@@ -1,0 +1,18 @@
+{
+  "name": "MAISON 365 — 호텔 바 · 세일즈 영어 학습",
+  "short_name": "MAISON 365",
+  "description": "365일 호텔 바 · 세일즈&마케팅 실무 영어 학습 모바일 웹앱",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#FFFFFF",
+  "theme_color": "#1B2A4A",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
