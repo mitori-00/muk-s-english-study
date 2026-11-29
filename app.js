@@ -12,14 +12,19 @@
   // Supabase Client Initialization
   // ---------------------------------------------------------------------------
   const cfg = window.APP_CONFIG || {};
+  const cleanSupabaseUrl = (cfg.SUPABASE_URL || '')
+    .trim()
+    .replace(/\/rest\/v1\/?$/i, '')
+    .replace(/\/+$/, '');
+  const cleanSupabaseKey = (cfg.SUPABASE_ANON_KEY || '').trim();
   const isSupabaseConfigured = Boolean(
-    cfg.SUPABASE_URL &&
-      cfg.SUPABASE_ANON_KEY &&
+    cleanSupabaseUrl &&
+      cleanSupabaseKey &&
       window.supabase &&
       typeof window.supabase.createClient === 'function'
   );
   const sb = isSupabaseConfigured
-    ? window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
+    ? window.supabase.createClient(cleanSupabaseUrl, cleanSupabaseKey, {
         auth: { persistSession: false, autoRefreshToken: false },
       })
     : null;
@@ -411,13 +416,21 @@
   async function checkCloudConnection() {
     if (!sb) {
       state.dbStatus = 'local';
+      state.dbError = 'config.js 미설정';
       return 'local';
     }
     try {
       const { error } = await sb.from('user_profiles').select('id').limit(1);
-      state.dbStatus = error ? 'local' : 'cloud';
-    } catch {
+      if (error) {
+        state.dbStatus = 'local';
+        state.dbError = error.message || 'DB 응답 오류';
+      } else {
+        state.dbStatus = 'cloud';
+        state.dbError = '';
+      }
+    } catch (err) {
       state.dbStatus = 'local';
+      state.dbError = err && err.message ? err.message : '네트워크 오류';
     }
     return state.dbStatus;
   }
@@ -425,6 +438,7 @@
   const state = {
     loading: true,
     dbStatus: isSupabaseConfigured ? 'checking' : 'local',
+    dbError: '',
     bundle: emptyBundle(),
     activeTab: 'home',
     selectedDay: 1,

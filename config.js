@@ -5,6 +5,6 @@
 // (비워 두어도 브라우저 로컬 저장 모드로 모든 기능을 바로 사용할 수 있습니다.)
 // ============================================================================
 window.APP_CONFIG = {
-  SUPABASE_URL: 'https://yzszonddfzxlquzfsoae.supabase.co/rest/v1/',
+  SUPABASE_URL: 'https://yzszonddfzxlquzfsoae.supabase.co',
   SUPABASE_ANON_KEY: 'sb_publishable_XbBbU25nAWJwo6hs1N78Hw_b-Cezdjx',
 };
