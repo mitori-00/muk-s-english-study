@@ -408,8 +408,23 @@
   // ---------------------------------------------------------------------------
   // Global App State
   // ---------------------------------------------------------------------------
+  async function checkCloudConnection() {
+    if (!sb) {
+      state.dbStatus = 'local';
+      return 'local';
+    }
+    try {
+      const { error } = await sb.from('user_profiles').select('id').limit(1);
+      state.dbStatus = error ? 'local' : 'cloud';
+    } catch {
+      state.dbStatus = 'local';
+    }
+    return state.dbStatus;
+  }
+
   const state = {
     loading: true,
+    dbStatus: isSupabaseConfigured ? 'checking' : 'local',
     bundle: emptyBundle(),
     activeTab: 'home',
     selectedDay: 1,
@@ -1381,6 +1396,16 @@
               <button type="button" data-action="close-settings" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
             </div>
             <form id="settings-form" class="flex-1 space-y-6 overflow-y-auto px-5 py-5 safe-bottom">
+              <section class="flex items-center justify-between rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3">
+                <div>
+                  <p class="text-[11px] font-semibold uppercase tracking-wider text-hotel-muted">데이터 연결 상태</p>
+                  <p class="mt-0.5 text-xs text-hotel-navy">${state.dbStatus === 'cloud' ? 'Supabase 클라우드 DB 연결됨' : state.dbStatus === 'checking' ? '연결 상태 확인 중...' : '브라우저 로컬 저장 (DB 미연결)'}</p>
+                </div>
+                <span class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wide ${state.dbStatus === 'cloud' ? 'bg-hotel-navy text-white' : 'border border-hotel-rose/30 bg-hotel-rose-soft text-hotel-rose'}">
+                  <span class="h-2 w-2 rounded-full ${state.dbStatus === 'cloud' ? 'bg-hotel-gold' : 'bg-hotel-rose'}"></span>
+                  ${state.dbStatus === 'cloud' ? 'cloud' : 'local'}
+                </span>
+              </section>
               <section>
                 <h3 class="mb-2.5 text-xs font-bold uppercase tracking-wider text-hotel-navy">테마 설정</h3>
                 <div class="space-y-2">
@@ -1431,7 +1456,7 @@
                 <input id="st-email" type="email" value="${esc(d.email)}" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3 text-sm text-hotel-navy" />
                 <div class="mt-2 flex items-center justify-between rounded-xl bg-hotel-gold-soft/70 px-3 py-2 text-[11px] text-hotel-navy">
                   <span class="font-medium">기기 기억 자동 로그인 (${expText}까지)</span>
-                  <span class="text-[10px] text-hotel-muted">${isSupabaseConfigured ? 'Supabase 연동' : '로컬 저장'}</span>
+                  <span class="text-[10px] font-bold uppercase ${state.dbStatus === 'cloud' ? 'text-hotel-navy' : 'text-hotel-rose'}">${state.dbStatus === 'cloud' ? 'cloud' : 'local'}</span>
                 </div>
               </section>
               <section class="grid grid-cols-2 gap-2.5">
@@ -1441,10 +1466,6 @@
                 <div class="flex rounded-xl border border-hotel-line bg-hotel-surface p-1">
                   ${[0.8, 1.0].map((r) => `<button type="button" data-st-rate="${r}" class="flex-1 rounded-lg py-1.5 text-xs font-semibold ${Number(d.ttsRate) === r ? 'bg-hotel-gold text-white' : 'text-hotel-muted'}">${r.toFixed(1)}x</button>`).join('')}
                 </div>
-              </section>
-              <section class="grid grid-cols-2 gap-2.5">
-                <button type="button" data-action="export-json" class="rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy">JSON 백업</button>
-                <label class="flex cursor-pointer items-center justify-center rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy">JSON 복원<input id="import-json-input" type="file" accept="application/json" class="hidden" /></label>
               </section>
               <div class="space-y-2.5 pt-2">
                 <button type="submit" class="w-full rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white">변경 사항 저장</button>
@@ -2017,6 +2038,9 @@
           state.stDraft = JSON.parse(JSON.stringify(state.bundle.profile));
           state.showSettings = true;
           render();
+          checkCloudConnection().then(() => {
+            if (state.showSettings) render();
+          });
         } else if (act === 'close-settings') {
           state.showSettings = false;
           render();
@@ -2117,8 +2141,8 @@
   // Bootstrap
   // ---------------------------------------------------------------------------
   render();
-  restoreAutoSession()
-    .then((restored) => {
+  Promise.all([restoreAutoSession(), checkCloudConnection()])
+    .then(([restored]) => {
       state.bundle = restored;
       if (restored.profile && restored.profile.targetDate) {
         state.selectedDay = getCurrentDayNumber(restored.profile.targetDate);
