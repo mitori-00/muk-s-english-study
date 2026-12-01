@@ -18,6 +18,7 @@ create table if not exists public.user_profiles (
     '바 스몰톡 · 라이프스타일 & 원어민 구동사'
   ],
   target_date date not null default '2026-12-01',
+  end_date date not null default '2027-02-28',
   goal_period text not null default 'daily' check (goal_period in ('daily', 'weekly', 'monthly')),
   goal_word_count integer not null default 12,
   goal_sentence_count integer not null default 3,

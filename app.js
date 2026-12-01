@@ -2,7 +2,8 @@
   'use strict';
 
   const DEVICE_TOKEN_KEY = 'maison365_device_token';
-  const LOCAL_BUNDLE_KEY = 'maison365_local_bundle_v1';
+  const LOCAL_BUNDLE_KEY = 'maison365_local_bundle_v2';
+  const SHARED_POOL_STORAGE_KEY = 'maison365_shared_pool_v1';
   const THIRTY_DAYS_SEC = 60 * 60 * 24 * 30;
   const THIRTY_DAYS_MS = THIRTY_DAYS_SEC * 1000;
   const WEEKDAYS_KO = ['일', '월', '화', '수', '목', '금', '토'];
@@ -98,64 +99,27 @@
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
+  function addDays(dateStr, days) {
+    const d = parseISODate(dateStr);
+    d.setDate(d.getDate() + days);
+    return formatISODate(d);
+  }
+
+  function formatShortDate(dateStr) {
+    const d = parseISODate(dateStr);
+    return `${d.getMonth() + 1}.${d.getDate()}`;
+  }
+
   function formatDisplayDate(dateStr) {
     const d = parseISODate(dateStr);
-    return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')} (${WEEKDAYS_KO[d.getDay()]})`;
+    return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
   }
 
-  function getCurrentDayNumber(startDate) {
-    const start = parseISODate(startDate);
+  function getDDay(endDateStr) {
+    const end = parseISODate(endDateStr);
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const diff = Math.floor((today - start) / 86400000) + 1;
-    return Math.min(365, Math.max(1, diff));
-  }
-
-  function getThemeForDay(day) {
-    if (day === 365) {
-      return { week: 'FINAL', role: 'final', theme: '연간 파이널 리뷰 (365일 총정리)' };
-    }
-    const weekNum = Math.floor((day - 1) / 7) + 1;
-    const week = 'W' + String(weekNum).padStart(2, '0');
-    const offset = (day - 1) % 7;
-    if (offset === 0) return { week, role: 'study', theme: THEMES[0] };
-    if (offset === 1) return { week, role: 'study', theme: THEMES[1] };
-    if (offset === 2) return { week, role: 'study', theme: THEMES[2] };
-    if (offset === 3) return { week, role: 'study', theme: THEMES[3] };
-    if (offset === 4) {
-      return {
-        week,
-        role: 'study',
-        theme:
-          weekNum % 2 === 1
-            ? '바 스몰톡 · 라이프스타일 & 여행 (홀수주)'
-            : '원어민 구동사 · 뉘앙스 (짝수주)',
-      };
-    }
-    if (offset === 5) return { week, role: 'sunday_test', theme: `${week} 일요일 주간 테스트` };
-    return { week, role: 'monday_review', theme: `${week} 월요일 오답 · 3줄 영작` };
-  }
-
-  function generate365Schedule(startDate, dayStatusMap) {
-    const base = parseISODate(startDate);
-    const arr = [];
-    for (let day = 1; day <= 365; day++) {
-      const dt = new Date(base);
-      dt.setDate(base.getDate() + (day - 1));
-      const meta = getThemeForDay(day);
-      const saved = dayStatusMap[day];
-      arr.push({
-        day,
-        date: formatISODate(dt),
-        weekdayLabel: WEEKDAYS_KO[dt.getDay()],
-        week: meta.week,
-        role: meta.role,
-        theme: meta.theme,
-        status: saved ? saved.status : 'pending',
-        memo: saved ? saved.memo : '',
-      });
-    }
-    return arr;
+    return Math.round((end - today) / 86400000);
   }
 
   function speakEnglish(text) {
@@ -177,14 +141,285 @@
     synth.speak(u);
   }
 
+  function shuffle(arr) {
+    const copy = arr.slice();
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = copy[i];
+      copy[i] = copy[j];
+      copy[j] = tmp;
+    }
+    return copy;
+  }
+
   // ---------------------------------------------------------------------------
-  // Local + Supabase Persistence
+  // Week-Based Curriculum Generator (Global Themes + Per-Week Theme Override)
+  // ---------------------------------------------------------------------------
+  function getShortThemeLabel(themeName) {
+    if (!themeName) return '학습';
+    if (themeName.startsWith('세일즈')) return '세일즈·협상';
+    if (themeName.startsWith('호텔')) return '호텔·VIP';
+    if (themeName.startsWith('마케팅')) return '마케팅·실무';
+    if (themeName.startsWith('럭셔리')) return '럭셔리 F&B';
+    if (themeName.startsWith('바 스몰톡')) return '바 스몰톡';
+    return themeName.split(' · ')[0];
+  }
+
+  function itemMatchesTheme(item, themeName) {
+    if (!item || !themeName) return false;
+    if (item.theme === themeName) return true;
+    const prefix = themeName.split(' · ')[0].trim();
+    return Boolean(prefix && item.theme && item.theme.startsWith(prefix));
+  }
+
+  function getEffectiveThemesForWeek(weekCode, profile) {
+    const overrides = state.bundle.weekThemes || {};
+    if (Array.isArray(overrides[weekCode]) && overrides[weekCode].length > 0) {
+      return overrides[weekCode];
+    }
+    if (profile && Array.isArray(profile.selectedThemes) && profile.selectedThemes.length > 0) {
+      return profile.selectedThemes;
+    }
+    return THEMES;
+  }
+
+  function isWeekThemeOverridden(weekCode) {
+    const overrides = state.bundle.weekThemes || {};
+    return Array.isArray(overrides[weekCode]) && overrides[weekCode].length > 0;
+  }
+
+  function buildWeeks(profile) {
+    const startStr = profile.targetDate || '2026-12-01';
+    const endStr = profile.endDate || addDays(startStr, 89);
+    const start = parseISODate(startStr);
+    const end = parseISODate(endStr);
+    const totalDays = Math.max(7, Math.floor((end - start) / 86400000) + 1);
+    const totalWeeks = Math.min(52, Math.max(1, Math.ceil(totalDays / 7)));
+
+    const now = new Date();
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const elapsedDays = Math.floor((today - start) / 86400000);
+    const currentWeekNum = Math.min(totalWeeks, Math.max(1, Math.floor(elapsedDays / 7) + 1));
+
+    const weeks = [];
+    for (let w = 1; w <= totalWeeks; w++) {
+      const wkCode = 'W' + String(w).padStart(2, '0');
+      const wkStart = addDays(startStr, (w - 1) * 7);
+      const wkEnd = addDays(startStr, Math.min(totalDays - 1, w * 7 - 1));
+      const activeThemes = getEffectiveThemesForWeek(wkCode, profile);
+      const isCustomTheme = isWeekThemeOverridden(wkCode);
+
+      const days = [0, 1, 2, 3, 4].map((offset) => {
+        const absDay = (w - 1) * 7 + (offset + 1);
+        const dt = addDays(wkStart, offset);
+        const wd = WEEKDAYS_KO[parseISODate(dt).getDay()];
+        const assignedTheme = activeThemes[offset % activeThemes.length] || THEMES[0];
+        return {
+          absDay,
+          slotIndex: offset,
+          date: dt,
+          weekday: wd,
+          shortTheme: getShortThemeLabel(assignedTheme),
+          fullTheme: assignedTheme,
+        };
+      });
+      weeks.push({
+        weekNum: w,
+        weekCode: wkCode,
+        startDate: wkStart,
+        endDate: wkEnd,
+        isCurrent: w === currentWeekNum,
+        isCustomTheme,
+        activeThemes,
+        days,
+      });
+    }
+    return { weeks, totalWeeks, currentWeekNum };
+  }
+
+  function rotateArray(arr, shift) {
+    if (!arr.length) return [];
+    const k = ((shift % arr.length) + arr.length) % arr.length;
+    return arr.slice(k).concat(arr.slice(0, k));
+  }
+
+  function loadLocalSharedPool() {
+    try {
+      const raw = localStorage.getItem(SHARED_POOL_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveLocalSharedPool(poolMap) {
+    try {
+      localStorage.setItem(SHARED_POOL_STORAGE_KEY, JSON.stringify(poolMap || {}));
+    } catch {}
+  }
+
+  function getAllAvailableThemes(profile) {
+    const set = new Set(THEMES);
+    if (profile && Array.isArray(profile.selectedThemes)) {
+      profile.selectedThemes.forEach((t) => t && set.add(t));
+    }
+    const overrides = (state.bundle && state.bundle.weekThemes) || {};
+    Object.values(overrides).forEach((arr) => {
+      if (Array.isArray(arr)) arr.forEach((t) => t && set.add(t));
+    });
+    return Array.from(set);
+  }
+
+  async function ensureSharedPoolForTheme(weekCode, theme, profile, forceRetry) {
+    if (!sb || !weekCode || !theme) return;
+    if (weekCode === 'W01' && THEMES.includes(theme)) return;
+    const poolKey = `${weekCode}::${theme}`;
+    if (!forceRetry && Array.isArray(state.sharedPoolCache[poolKey]) && state.sharedPoolCache[poolKey].length > 0) {
+      return;
+    }
+    if (state.loadingPoolKeys[poolKey]) return;
+
+    state.loadingPoolKeys[poolKey] = true;
+    delete state.failedPoolKeys[poolKey];
+    render();
+
+    try {
+      // 1. 공용 캐시 테이블 먼저 조회 (이미 있으면 AI 호출 0회)
+      const { data: cached } = await sb
+        .from('shared_curriculum_pool')
+        .select('items')
+        .eq('pool_key', poolKey)
+        .maybeSingle();
+
+      if (cached && Array.isArray(cached.items) && cached.items.length > 0) {
+        state.sharedPoolCache[poolKey] = cached.items;
+        saveLocalSharedPool(state.sharedPoolCache);
+        delete state.loadingPoolKeys[poolKey];
+        render();
+        return;
+      }
+
+      // 2. 최초 1회: Supabase Edge Function 호출해 새 표현 생성 및 공용 저장
+      const { data, error } = await sb.functions.invoke('generate-week-content', {
+        body: {
+          weekCode,
+          theme,
+          wordCount: Math.max(15, Number((profile && profile.goalWordCount) || 12)),
+          sentenceCount: Math.max(5, Number((profile && profile.goalSentenceCount) || 3)),
+        },
+      });
+
+      if (!error && data && Array.isArray(data.items) && data.items.length > 0) {
+        state.sharedPoolCache[poolKey] = data.items;
+        saveLocalSharedPool(state.sharedPoolCache);
+      } else {
+        state.failedPoolKeys[poolKey] = true;
+      }
+    } catch {
+      state.failedPoolKeys[poolKey] = true;
+    } finally {
+      delete state.loadingPoolKeys[poolKey];
+      render();
+    }
+  }
+
+  function ensureSharedPoolForWeek(weekNum, profile) {
+    if (!sb || !profile) return;
+    const wkCode = 'W' + String(weekNum).padStart(2, '0');
+    const activeThemes = Array.from(new Set(getEffectiveThemesForWeek(wkCode, profile)));
+    activeThemes.forEach((t) => {
+      ensureSharedPoolForTheme(wkCode, t, profile, false);
+    });
+  }
+
+  /**
+   * 주차별 적용 테마(기본 테마 또는 해당 주차 커스텀 테마)에 속한 단어·예문·슬랭만 추출하고
+   * 공용 AI 캐시(sharedPoolCache)가 있으면 우선 사용, 없으면 기본 데이터로 부드럽게 폴백합니다.
+   */
+  function getItemsForWeekSlot(weekNum, slotIndex, profile, allItems) {
+    const wkCode = 'W' + String(weekNum).padStart(2, '0');
+    const absDay = (weekNum - 1) * 7 + (slotIndex + 1);
+    const activeThemes = getEffectiveThemesForWeek(wkCode, profile);
+    const slotTheme = activeThemes[slotIndex % activeThemes.length] || THEMES[0];
+    const poolKey = `${wkCode}::${slotTheme}`;
+
+    const cachedPool = state.sharedPoolCache && state.sharedPoolCache[poolKey];
+    const themePool =
+      Array.isArray(cachedPool) && cachedPool.length > 0
+        ? cachedPool
+        : allItems.filter((i) => itemMatchesTheme(i, slotTheme));
+
+    const maxWords = Math.max(1, Number(profile.goalWordCount || 12));
+    const maxSents = Math.max(1, Number(profile.goalSentenceCount || 3));
+
+    const rawWords = rotateArray(themePool.filter((i) => i.type === 'word'), slotIndex * 2).slice(0, maxWords);
+    const rawSents = rotateArray(themePool.filter((i) => i.type === 'sentence'), slotIndex).slice(0, maxSents);
+    const rawSlangs = rotateArray(themePool.filter((i) => i.type === 'slang'), slotIndex).slice(0, 2);
+
+    const mapItem = (it) => {
+      const mappedId = `${wkCode}-S${slotIndex}-${it.id}`;
+      return Object.assign({}, it, {
+        id: mappedId,
+        week: wkCode,
+        day: absDay,
+        status: state.bundle.studyStatusMap[mappedId] || 'unstudied',
+      });
+    };
+
+    const words = rawWords.map(mapItem);
+    const sentences = rawSents.map(mapItem);
+    const slangs = rawSlangs.map(mapItem);
+
+    return {
+      words,
+      sentences,
+      slangs,
+      all: [...words, ...sentences, ...slangs],
+    };
+  }
+
+  function getWeekStats(weekObj, profile, allItems) {
+    let totalCount = 0;
+    let doneCount = 0;
+    const dayStats = weekObj.days.map((d) => {
+      const group = getItemsForWeekSlot(weekObj.weekNum, d.slotIndex, profile, allItems);
+      const t = group.all.length;
+      const done = group.all.filter((i) => i.status === 'mastered').length;
+      totalCount += t;
+      doneCount += done;
+      return {
+        slotIndex: d.slotIndex,
+        total: t,
+        done,
+        isDone: t > 0 && done === t,
+        percent: t ? Math.round((done / t) * 100) : 0,
+      };
+    });
+
+    const percent = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
+    const testRecord = state.bundle.weeklyTests[weekObj.weekCode];
+    const allDaysDone = totalCount > 0 && doneCount === totalCount;
+    const isWeekCompleted = allDaysDone && Boolean(testRecord);
+
+    return {
+      totalCount,
+      doneCount,
+      percent,
+      dayStats,
+      allDaysDone,
+      testRecord,
+      isWeekCompleted,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Persistence (Local + Supabase)
   // ---------------------------------------------------------------------------
   function emptyBundle() {
     return {
       profile: null,
       studyStatusMap: {},
-      dayStatusMap: {},
+      weekThemes: {},
       weeklyTests: {},
       mondayOutputs: {},
       customItems: [],
@@ -193,13 +428,18 @@
 
   function loadLocalBundle() {
     try {
-      const raw = localStorage.getItem(LOCAL_BUNDLE_KEY);
+      const raw =
+        localStorage.getItem(LOCAL_BUNDLE_KEY) ||
+        localStorage.getItem('maison365_local_bundle_v1');
       if (!raw) return emptyBundle();
       const parsed = JSON.parse(raw);
       if (parsed.profile && parsed.profile.sessionExpiresAt) {
         if (Date.now() > new Date(parsed.profile.sessionExpiresAt).getTime()) {
           return Object.assign(emptyBundle(), parsed, { profile: null });
         }
+      }
+      if (parsed.profile && !parsed.profile.endDate) {
+        parsed.profile.endDate = addDays(parsed.profile.targetDate || '2026-12-01', 89);
       }
       return Object.assign(emptyBundle(), parsed);
     } catch {
@@ -214,12 +454,14 @@
   }
 
   function mapDbProfile(row, expiresAt) {
+    const start = String(row.target_date || '2026-12-01');
+    const localEnd = loadLocalBundle().profile?.endDate;
     return {
       id: String(row.id),
       email: String(row.email),
       selectedThemes: Array.isArray(row.selected_themes) ? row.selected_themes : [...THEMES],
-      targetDate: String(row.target_date || '2026-12-01'),
-      goalPeriod: row.goal_period || 'daily',
+      targetDate: start,
+      endDate: row.end_date ? String(row.end_date) : localEnd || addDays(start, 89),
       goalWordCount: Number(row.goal_word_count || 12),
       goalSentenceCount: Number(row.goal_sentence_count || 3),
       ttsAccent: row.tts_accent || 'en-US',
@@ -228,19 +470,30 @@
     };
   }
 
+  async function checkCloudConnection() {
+    if (!sb) {
+      state.dbStatus = 'local';
+      return 'local';
+    }
+    try {
+      const { error } = await sb.from('user_profiles').select('id').limit(1);
+      state.dbStatus = error ? 'local' : 'cloud';
+    } catch {
+      state.dbStatus = 'local';
+    }
+    return state.dbStatus;
+  }
+
   async function fetchUserBundleFromDB(userId, profile) {
     if (!sb) return Object.assign(loadLocalBundle(), { profile });
-    const [studyRes, dayRes, testRes, outRes, custRes] = await Promise.all([
+    const [studyRes, testRes, outRes, custRes] = await Promise.all([
       sb.from('study_progress').select('*').eq('user_id', userId),
-      sb.from('day_progress').select('*').eq('user_id', userId),
       sb.from('weekly_test_records').select('*').eq('user_id', userId),
       sb.from('monday_outputs').select('*').eq('user_id', userId),
       sb.from('custom_study_items').select('*').eq('user_id', userId),
     ]);
     const studyStatusMap = {};
     (studyRes.data || []).forEach((r) => (studyStatusMap[r.item_id] = r.status));
-    const dayStatusMap = {};
-    (dayRes.data || []).forEach((r) => (dayStatusMap[r.day_number] = { status: r.status, memo: r.memo || '' }));
     const weeklyTests = {};
     (testRes.data || []).forEach((r) => {
       weeklyTests[r.week] = {
@@ -266,8 +519,16 @@
         completed: Boolean(r.completed),
       });
     });
-    const customItems = (custRes.data || []).map((r) => r.item_data).filter(Boolean);
-    const b = { profile, studyStatusMap, dayStatusMap, weeklyTests, mondayOutputs, customItems };
+    let weekThemes = {};
+    const customItems = [];
+    (custRes.data || []).forEach((r) => {
+      if (r.item_data && r.item_data.__meta === 'weekThemes') {
+        weekThemes = r.item_data.weekThemes || {};
+      } else if (r.item_data) {
+        customItems.push(r.item_data);
+      }
+    });
+    const b = { profile, studyStatusMap, weekThemes, weeklyTests, mondayOutputs, customItems };
     saveLocalBundle(b);
     return b;
   }
@@ -318,6 +579,37 @@
     }
   }
 
+  async function safeUpsertProfileRow(existingId, payload) {
+    // end_date 컬럼이 아직 DB에 없는 경우에도 에러 없이 자동 폴백
+    if (!existingId) {
+      let res = await sb.from('user_profiles').insert(payload).select('*').single();
+      if (res.error && String(res.error.message || '').includes('end_date')) {
+        const copy = Object.assign({}, payload);
+        delete copy.end_date;
+        res = await sb.from('user_profiles').insert(copy).select('*').single();
+      }
+      return res;
+    } else {
+      let res = await sb
+        .from('user_profiles')
+        .update(payload)
+        .eq('id', existingId)
+        .select('*')
+        .single();
+      if (res.error && String(res.error.message || '').includes('end_date')) {
+        const copy = Object.assign({}, payload);
+        delete copy.end_date;
+        res = await sb
+          .from('user_profiles')
+          .update(copy)
+          .eq('id', existingId)
+          .select('*')
+          .single();
+      }
+      return res;
+    }
+  }
+
   async function loginWithEmail(params) {
     const email = params.email.trim().toLowerCase();
     const deviceToken = getOrCreateDeviceToken();
@@ -330,7 +622,7 @@
         email,
         selectedThemes: params.selectedThemes,
         targetDate: params.targetDate,
-        goalPeriod: params.goalPeriod,
+        endDate: params.endDate,
         goalWordCount: params.goalWordCount,
         goalSentenceCount: params.goalSentenceCount,
         ttsAccent: (local.profile && local.profile.ttsAccent) || 'en-US',
@@ -348,38 +640,22 @@
       .eq('email', email)
       .maybeSingle();
 
-    let pRow = existing;
-    if (!pRow) {
-      const { data: inserted, error } = await sb
-        .from('user_profiles')
-        .insert({
-          email,
-          selected_themes: params.selectedThemes,
-          target_date: params.targetDate,
-          goal_period: params.goalPeriod,
-          goal_word_count: params.goalWordCount,
-          goal_sentence_count: params.goalSentenceCount,
-        })
-        .select('*')
-        .single();
-      if (error) throw error;
-      pRow = inserted;
-    } else {
-      const { data: updated } = await sb
-        .from('user_profiles')
-        .update({
-          selected_themes: params.selectedThemes,
-          target_date: params.targetDate,
-          goal_period: params.goalPeriod,
-          goal_word_count: params.goalWordCount,
-          goal_sentence_count: params.goalSentenceCount,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', existing.id)
-        .select('*')
-        .single();
-      if (updated) pRow = updated;
-    }
+    const payload = {
+      email,
+      selected_themes: params.selectedThemes,
+      target_date: params.targetDate,
+      end_date: params.endDate,
+      goal_period: 'daily',
+      goal_word_count: params.goalWordCount,
+      goal_sentence_count: params.goalSentenceCount,
+      updated_at: new Date().toISOString(),
+    };
+
+    const { data: pRow, error } = await safeUpsertProfileRow(
+      existing ? existing.id : null,
+      payload
+    );
+    if (error || !pRow) throw error || new Error('프로필 저장 실패');
 
     await sb.from('device_sessions').upsert({
       device_token: deviceToken,
@@ -389,98 +665,78 @@
       last_seen_at: new Date().toISOString(),
     });
 
-    return await fetchUserBundleFromDB(pRow.id, mapDbProfile(pRow, expiresAt));
+    const mapped = mapDbProfile(pRow, expiresAt);
+    mapped.endDate = params.endDate;
+    return await fetchUserBundleFromDB(pRow.id, mapped);
   }
 
   async function syncProfile(p) {
     if (!sb) return;
-    await sb
-      .from('user_profiles')
-      .update({
-        email: p.email.trim().toLowerCase(),
-        selected_themes: p.selectedThemes,
-        target_date: p.targetDate,
-        goal_period: p.goalPeriod,
-        goal_word_count: p.goalWordCount,
-        goal_sentence_count: p.goalSentenceCount,
-        tts_accent: p.ttsAccent,
-        tts_rate: p.ttsRate,
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', p.id);
+    await safeUpsertProfileRow(p.id, {
+      email: p.email.trim().toLowerCase(),
+      selected_themes: p.selectedThemes,
+      target_date: p.targetDate,
+      end_date: p.endDate,
+      goal_period: 'daily',
+      goal_word_count: p.goalWordCount,
+      goal_sentence_count: p.goalSentenceCount,
+      tts_accent: p.ttsAccent,
+      tts_rate: p.ttsRate,
+      updated_at: new Date().toISOString(),
+    });
   }
 
   // ---------------------------------------------------------------------------
-  // Global App State
+  // App State (No Bottom Tabs — Clean Linear Drill-Down Navigation)
+  // views: 'home' | 'week' | 'test' | 'review'
   // ---------------------------------------------------------------------------
-  async function checkCloudConnection() {
-    if (!sb) {
-      state.dbStatus = 'local';
-      state.dbError = 'config.js 미설정';
-      return 'local';
-    }
-    try {
-      const { error } = await sb.from('user_profiles').select('id').limit(1);
-      if (error) {
-        state.dbStatus = 'local';
-        state.dbError = error.message || 'DB 응답 오류';
-      } else {
-        state.dbStatus = 'cloud';
-        state.dbError = '';
-      }
-    } catch (err) {
-      state.dbStatus = 'local';
-      state.dbError = err && err.message ? err.message : '네트워크 오류';
-    }
-    return state.dbStatus;
-  }
-
   const state = {
     loading: true,
     dbStatus: isSupabaseConfigured ? 'checking' : 'local',
-    dbError: '',
     bundle: emptyBundle(),
-    activeTab: 'home',
-    selectedDay: 1,
-    showSettings: false,
-    showScheduleModal: false,
-    scheduleWeek: 'W01',
-    // Onboarding form state
+    view: 'home',
+    activeWeekNum: 1,
+    activeSlotIndex: 0, // 0..4 (Day 1..5 inside the week)
+    // Modals
+    showThemeModal: false,
+    themeModalScope: 'global', // 'global' | 'week'
+    showSettingsModal: false,
+    showSlangModal: false,
+    stDraft: null,
+    // Onboarding
     obThemes: [...THEMES],
-    obTargetDate: '2026-12-01',
-    obPeriod: 'daily',
+    obCustomThemes: [],
+    obThemeDraft: '',
+    obStartDate: '2026-12-01',
+    obEndDate: '2027-02-28',
     obWords: 12,
     obSentences: 3,
     obEmail: '',
     obError: '',
-    // Study tab state
+    // Week Study view
     studyMode: 'list', // 'list' | 'flashcard'
-    studyType: 'all',
-    studyStatus: 'all',
-    studySearch: '',
+    studyOnlyReview: false,
     studyExpandedId: null,
     fcHide: 'korean',
     fcIndex: 0,
     fcRevealed: false,
-    showAddModal: false,
-    // Test tab state
-    testWeek: 'W01',
-    testRevealAll: false,
-    testRevealedMap: {},
-    testDirection: 'en_to_ko',
+    // Weekly Test (Card Quiz: 12 words + 3 sentences + 1~2 slangs)
+    testQueue: [],
+    testIndex: 0,
+    testRevealed: false,
     testAnswers: {},
-    testNotice: '',
-    // Review tab state
-    reviewWeek: 'W01',
+    testFinished: false,
+    testDirection: 'en_to_ko',
+    // Review (Wrong Notes + 3-Line Output + Review Queue)
     reviewHideEn: true,
     reviewActiveLine: 1,
-    // Slang tab state
+    // Slang Roulette Modal
     slangPicked: [],
     slangModeLabel: '',
-    slangFilter: '전체',
-    slangSearch: '',
-    // Settings draft
-    stDraft: null,
+    // Shared AI Curriculum Pool Cache
+    sharedPoolCache: loadLocalSharedPool(),
+    loadingPoolKeys: {},
+    failedPoolKeys: {},
   };
 
   function getAllItems() {
@@ -492,69 +748,17 @@
     );
   }
 
-  function loadTestWeekAnswers(week) {
-    const rec = state.bundle.weeklyTests[week];
-    state.testAnswers = {};
-    if (rec) {
-      state.testDirection = rec.wordDirection || 'en_to_ko';
-      (rec.answers || []).forEach((a) => {
-        state.testAnswers[a.itemId] = Object.assign({}, a);
-      });
-    }
-    state.testRevealAll = false;
-    state.testRevealedMap = {};
-    state.testNotice = '';
-  }
-
-  function getMondayOutputsForWeek(week) {
-    const saved = state.bundle.mondayOutputs[week] || [];
-    return [1, 2, 3].map((no) => {
-      const found = saved.find((l) => l.lineNo === no);
-      if (found) return found;
-      return {
-        id: `${week}-L${no}`,
-        week,
-        lineNo: no,
-        usedWords: week === 'W01' && no === 1 ? 'bespoke, complimentary' : '',
-        englishSentence:
-          week === 'W01' && no === 1
-            ? 'Allow me to prepare a bespoke cocktail and a complimentary welcome bite for your VIP guests.'
-            : '',
-        koreanMeaning:
-          week === 'W01' && no === 1
-            ? 'VIP 고객분들을 위해 맞춤형 칵테일과 서비스 웰컴 바이트를 준비해 드리겠습니다.'
-            : '',
-        completed: false,
-      };
-    });
-  }
-
   function updateItemStatus(itemId, status) {
-    state.bundle.studyStatusMap[itemId] = status;
+    // 같은 상태를 다시 누르면 미완료(unstudied)로 토글
+    const current = state.bundle.studyStatusMap[itemId] || 'unstudied';
+    const next = current === status ? 'unstudied' : status;
+    state.bundle.studyStatusMap[itemId] = next;
     saveLocalBundle(state.bundle);
     if (sb && state.bundle.profile) {
       sb.from('study_progress')
         .upsert({
           user_id: state.bundle.profile.id,
           item_id: itemId,
-          status,
-          updated_at: new Date().toISOString(),
-        })
-        .then(() => {});
-    }
-    render();
-  }
-
-  function toggleDayStatus(day) {
-    const cur = state.bundle.dayStatusMap[day]?.status || 'pending';
-    const next = cur === 'completed' ? 'pending' : 'completed';
-    state.bundle.dayStatusMap[day] = { status: next, memo: '' };
-    saveLocalBundle(state.bundle);
-    if (sb && state.bundle.profile) {
-      sb.from('day_progress')
-        .upsert({
-          user_id: state.bundle.profile.id,
-          day_number: day,
           status: next,
           updated_at: new Date().toISOString(),
         })
@@ -563,24 +767,124 @@
     render();
   }
 
-  function saveWeeklyTestRecord(record) {
-    state.bundle.weeklyTests[record.week] = record;
+  function startWeeklyTest(weekNum) {
+    const profile = state.bundle.profile;
+    const allItems = getAllItems();
+    const weekWords = [];
+    const weekSentences = [];
+    const weekSlangs = [];
+
+    for (let s = 0; s < 5; s++) {
+      const g = getItemsForWeekSlot(weekNum, s, profile, allItems);
+      weekWords.push(...g.words);
+      weekSentences.push(...g.sentences);
+      weekSlangs.push(...g.slangs);
+    }
+
+    // 재암기 항목 최우선 + 나머지 랜덤 선별 (단어 12 + 예문 3 + 슬랭 1~2)
+    const pickPrioritized = (arr, limit) => {
+      const reviews = shuffle(arr.filter((i) => i.status === 'review'));
+      const others = shuffle(arr.filter((i) => i.status !== 'review'));
+      return [...reviews, ...others].slice(0, limit);
+    };
+
+    const selectedWords = pickPrioritized(weekWords, 12);
+    const selectedSentences = pickPrioritized(weekSentences, 3);
+    // 슬랭: 첫 번째 슬랭이 42자 미만이면 2개, 이상이면 1개
+    const shuffledSlangs = pickPrioritized(weekSlangs, 2);
+    const selectedSlangs =
+      shuffledSlangs.length > 1 && shuffledSlangs[0].english.length < 42
+        ? shuffledSlangs.slice(0, 2)
+        : shuffledSlangs.slice(0, 1);
+
+    state.testQueue = [...selectedWords, ...selectedSentences, ...selectedSlangs];
+    state.testIndex = 0;
+    state.testRevealed = false;
+    state.testAnswers = {};
+    state.testFinished = false;
+    state.activeWeekNum = weekNum;
+    state.view = 'test';
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  function finishWeeklyTest() {
+    const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+    const answers = state.testQueue.map((it) => ({
+      itemId: it.id,
+      itemType: it.type,
+      english: it.english,
+      korean: it.korean,
+      result: state.testAnswers[it.id] || 'X',
+      mondayRetryResult: null,
+    }));
+    const ok = answers.filter((a) => a.result === 'O').length;
+    const scorePercent = answers.length ? Math.round((ok / answers.length) * 100) : 0;
+
+    // 틀린 항목은 자동으로 재암기 표시
+    answers.forEach((a) => {
+      if (a.result === 'X') {
+        state.bundle.studyStatusMap[a.itemId] = 'review';
+        if (sb && state.bundle.profile) {
+          sb.from('study_progress')
+            .upsert({
+              user_id: state.bundle.profile.id,
+              item_id: a.itemId,
+              status: 'review',
+              updated_at: new Date().toISOString(),
+            })
+            .then(() => {});
+        }
+      }
+    });
+
+    const record = {
+      week: wkCode,
+      wordDirection: state.testDirection,
+      answers,
+      scorePercent,
+      completedAt: new Date().toISOString(),
+      mondayCompleted: false,
+      weeklyNote: '',
+    };
+    state.bundle.weeklyTests[wkCode] = record;
     saveLocalBundle(state.bundle);
+
     if (sb && state.bundle.profile) {
       sb.from('weekly_test_records')
         .upsert({
           user_id: state.bundle.profile.id,
-          week: record.week,
+          week: wkCode,
           word_direction: record.wordDirection,
           answers: record.answers,
           score_percent: record.scorePercent,
-          completed_at: record.completedAt || new Date().toISOString(),
-          monday_completed: record.mondayCompleted,
-          weekly_note: record.weeklyNote || '',
+          completed_at: record.completedAt,
+          monday_completed: false,
+          weekly_note: '',
           updated_at: new Date().toISOString(),
         })
         .then(() => {});
     }
+
+    state.testFinished = true;
+    render();
+  }
+
+  function getMondayOutputsForWeek(wkCode) {
+    const saved = state.bundle.mondayOutputs[wkCode] || [];
+    return [1, 2, 3].map((no) => {
+      const found = saved.find((l) => l.lineNo === no);
+      if (found) return found;
+      return {
+        id: `${wkCode}-L${no}`,
+        week: wkCode,
+        lineNo: no,
+        usedWords: '',
+        englishSentence: '',
+        koreanMeaning: '',
+        completed: false,
+      };
+    });
   }
 
   function saveMondayLine(line) {
@@ -605,90 +909,121 @@
     }
   }
 
+  function spinSlang() {
+    const all = getAllItems().filter((i) => i.type === 'slang');
+    if (!all.length) return;
+    const first = all[Math.floor(Math.random() * all.length)];
+    if (first.english.length < 42 && all.length > 1) {
+      const others = all.filter((s) => s.id !== first.id);
+      const second = others[Math.floor(Math.random() * others.length)];
+      state.slangPicked = [first, second];
+      state.slangModeLabel = '짧은 표현 2개 배정';
+    } else {
+      state.slangPicked = [first];
+      state.slangModeLabel = '긴 문장 1개 집중';
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // Renderers
+  // 1. Onboarding View
   // ---------------------------------------------------------------------------
   function renderOnboarding() {
-    const periods = [
-      { v: 'daily', l: '일', w: 12, s: 3 },
-      { v: 'weekly', l: '주', w: 60, s: 15 },
-      { v: 'monthly', l: '월', w: 240, s: 60 },
-    ];
+    const hasProfile = Boolean(state.bundle.profile);
+    const obAvailableThemes = Array.from(new Set([...THEMES, ...(state.obCustomThemes || []), ...(state.obThemes || [])]));
     return `
       <div class="min-h-[100dvh] bg-white safe-top safe-bottom">
         <div class="mx-auto max-w-[430px] px-5 pt-6 pb-12">
+          ${hasProfile ? `<div class="mb-4 flex items-center justify-between"><button type="button" data-action="go-home" class="inline-flex items-center gap-1 text-xs font-semibold text-hotel-navy"><i data-lucide="chevron-left" class="h-4 w-4"></i> 홈으로</button><span class="text-[11px] text-hotel-muted">초기 설정 화면</span></div>` : ''}
           <div class="mb-8 text-center">
             <div class="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft">
               <i data-lucide="wine" class="h-5 w-5 text-hotel-gold"></i>
             </div>
             <p class="font-serif-brand text-2xl font-semibold tracking-[0.18em] text-hotel-navy">MAISON 365</p>
-            <p class="mt-1 text-xs font-medium text-hotel-muted">호텔 바 · 세일즈&amp;마케팅 365일 실무 영어</p>
+            <p class="mt-1 text-xs font-medium text-hotel-muted">나만의 맞춤형 실전 영어 365</p>
           </div>
 
-          <form id="ob-form" class="space-y-7">
-            <section>
-              <div class="mb-3 flex items-center justify-between">
-                <h2 class="text-sm font-semibold text-hotel-navy">테마 설정</h2>
-                <span class="text-xs font-medium text-hotel-gold">${state.obThemes.length}개 선택됨</span>
-              </div>
-              <div class="space-y-2">
-                ${THEMES.map((t) => {
-                  const active = state.obThemes.includes(t);
-                  return `
-                    <button type="button" data-ob-theme="${esc(t)}"
-                      class="flex w-full items-center justify-between rounded-2xl border px-4 py-3.5 text-left transition ${
-                        active
-                          ? 'border-hotel-gold bg-hotel-gold-soft/70 text-hotel-navy shadow-soft'
-                          : 'border-hotel-line bg-white text-hotel-muted'
-                      }">
-                      <span class="text-[13.5px] font-medium pr-3">${esc(t)}</span>
-                      <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
-                        active ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white'
-                      }">${active ? '<i data-lucide="check" class="h-3 w-3"></i>' : ''}</span>
-                    </button>`;
-                }).join('')}
-              </div>
-            </section>
-
-            <section>
-              <label class="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-hotel-navy">
-                <i data-lucide="calendar" class="h-4 w-4 text-hotel-gold"></i>
-                목표일 설정 (365일 시작 기준일)
-              </label>
-              <input id="ob-date" type="date" value="${esc(state.obTargetDate)}"
-                class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3.5 text-sm font-medium text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
-            </section>
-
+          <form id="ob-form" class="space-y-6">
             <section>
               <div class="mb-2.5 flex items-center justify-between">
-                <h2 class="text-sm font-semibold text-hotel-navy">주기별 목표 단어 · 문장</h2>
-                <div class="inline-flex rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
-                  ${periods
-                    .map(
-                      (p) => `
-                    <button type="button" data-ob-period="${p.v}" data-w="${p.w}" data-s="${p.s}"
-                      class="rounded-lg px-3 py-1 text-xs font-semibold ${
-                        state.obPeriod === p.v ? 'bg-hotel-navy text-white' : 'text-hotel-muted'
-                      }">${p.l}</button>`
-                    )
-                    .join('')}
+                <div>
+                  <h2 class="text-sm font-semibold text-hotel-navy">관심 테마 선택 · 직접 입력</h2>
+                  <p class="text-[11px] text-hotel-muted">추천 테마를 고르거나 원하는 주제를 직접 추가하세요</p>
+                </div>
+                <span class="shrink-0 text-xs font-medium text-hotel-gold">${state.obThemes.length}개 선택</span>
+              </div>
+              <div class="space-y-2">
+                ${obAvailableThemes.map((t) => {
+                  const active = state.obThemes.includes(t);
+                  const isCustom = !THEMES.includes(t);
+                  return `
+                    <div class="flex items-center gap-1.5">
+                      <button type="button" data-ob-theme="${esc(t)}"
+                        class="flex min-w-0 flex-1 items-center justify-between rounded-2xl border px-4 py-3 text-left transition ${
+                          active
+                            ? 'border-hotel-gold bg-hotel-gold-soft/70 text-hotel-navy'
+                            : 'border-hotel-line bg-white text-hotel-muted'
+                        }">
+                        <span class="flex min-w-0 items-center gap-1.5 pr-3 text-[13px] font-medium">
+                          ${isCustom ? '<span class="shrink-0 rounded-md bg-hotel-navy-soft px-1.5 py-0.5 text-[10px] font-bold text-hotel-navy">맞춤</span>' : ''}
+                          <span class="truncate">${esc(t)}</span>
+                        </span>
+                        <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${
+                          active ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white'
+                        }">${active ? '<i data-lucide="check" class="h-3 w-3"></i>' : ''}</span>
+                      </button>
+                      ${isCustom ? `<button type="button" data-ob-remove-theme="${esc(t)}" title="테마 삭제" class="flex h-11 w-10 shrink-0 items-center justify-center rounded-2xl border border-status-todo-border bg-status-todo-bg text-status-todo-text active:scale-95"><i data-lucide="x" class="h-4 w-4"></i></button>` : ''}
+                    </div>`;
+                }).join('')}
+              </div>
+              <div class="mt-2.5 flex items-center gap-2">
+                <input id="ob-custom-theme-input" type="text" maxlength="40" value="${esc(state.obThemeDraft)}" placeholder="새 테마 직접 입력 (예: 와인 소믈리에, 해외 여행)"
+                  class="min-w-0 flex-1 rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
+                <button type="button" id="ob-add-theme-btn" class="shrink-0 rounded-2xl border border-hotel-gold/50 bg-hotel-gold-soft px-4 py-2.5 text-xs font-bold text-hotel-navy active:scale-95">추가</button>
+              </div>
+            </section>
+
+            <section>
+              <h2 class="mb-2.5 flex items-center gap-1.5 text-sm font-semibold text-hotel-navy">
+                <i data-lucide="calendar" class="h-4 w-4 text-hotel-gold"></i>
+                목표 기간 (시작일 ~ 마감일)
+              </h2>
+              <div class="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-hotel-muted">시작일</label>
+                  <input id="ob-start" type="date" value="${esc(state.obStartDate)}"
+                    class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3 py-3 text-xs font-semibold text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-[11px] font-medium text-hotel-muted">마감일</label>
+                  <input id="ob-end" type="date" value="${esc(state.obEndDate)}"
+                    class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3 py-3 text-xs font-semibold text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
                 </div>
               </div>
+            </section>
+
+            <section>
+              <h2 class="mb-2.5 text-sm font-semibold text-hotel-navy">하루 목표 학습량</h2>
               <div class="grid grid-cols-2 gap-3">
                 <div class="rounded-2xl border border-hotel-line bg-white p-3.5">
-                  <p class="text-[11px] font-medium text-hotel-muted">목표 단어</p>
+                  <p class="text-[11px] font-medium text-hotel-muted">일일 단어</p>
                   <div class="mt-2 flex items-center justify-between">
-                    <button type="button" data-ob-step="w-dec" class="flex h-8 w-8 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
-                    <span class="font-serif-brand text-xl font-semibold text-hotel-navy">${state.obWords}<span class="ml-0.5 font-sans text-xs font-normal text-hotel-muted">개</span></span>
-                    <button type="button" data-ob-step="w-inc" class="flex h-8 w-8 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
+                    <button type="button" data-ob-step="w-dec" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
+                    <div class="flex items-baseline justify-center">
+                      <input id="ob-words-input" type="number" inputmode="numeric" min="1" max="100" value="${state.obWords}" class="w-12 bg-transparent text-center font-serif-brand text-xl font-semibold text-hotel-navy outline-none focus:rounded-lg focus:bg-hotel-surface" />
+                      <span class="font-sans text-xs text-hotel-muted">개</span>
+                    </div>
+                    <button type="button" data-ob-step="w-inc" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
                   </div>
                 </div>
                 <div class="rounded-2xl border border-hotel-line bg-white p-3.5">
-                  <p class="text-[11px] font-medium text-hotel-muted">목표 문장</p>
+                  <p class="text-[11px] font-medium text-hotel-muted">일일 문장</p>
                   <div class="mt-2 flex items-center justify-between">
-                    <button type="button" data-ob-step="s-dec" class="flex h-8 w-8 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
-                    <span class="font-serif-brand text-xl font-semibold text-hotel-gold">${state.obSentences}<span class="ml-0.5 font-sans text-xs font-normal text-hotel-muted">개</span></span>
-                    <button type="button" data-ob-step="s-inc" class="flex h-8 w-8 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
+                    <button type="button" data-ob-step="s-dec" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
+                    <div class="flex items-baseline justify-center">
+                      <input id="ob-sentences-input" type="number" inputmode="numeric" min="1" max="50" value="${state.obSentences}" class="w-12 bg-transparent text-center font-serif-brand text-xl font-semibold text-hotel-gold outline-none focus:rounded-lg focus:bg-hotel-surface" />
+                      <span class="font-sans text-xs text-hotel-muted">개</span>
+                    </div>
+                    <button type="button" data-ob-step="s-inc" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
                   </div>
                 </div>
               </div>
@@ -697,556 +1032,616 @@
             <section>
               <label class="mb-2 flex items-center gap-1.5 text-sm font-semibold text-hotel-navy">
                 <i data-lucide="mail" class="h-4 w-4 text-hotel-gold"></i>
-                이메일 입력 (DB 저장 · 비밀번호 없음)
+                이메일 입력 (비밀번호 없음 · 30일 자동 유지)
               </label>
               <input id="ob-email" type="email" inputmode="email" placeholder="name@hotel.com" value="${esc(state.obEmail)}"
                 class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3.5 text-sm text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
-              <div class="mt-2.5 flex items-center gap-1.5 text-xs text-hotel-muted">
-                <i data-lucide="shield-check" class="h-3.5 w-3.5 shrink-0 text-hotel-gold"></i>
-                <span>현재 기기를 자동 기억해 <strong>30일간 로그인 상태가 유지</strong>됩니다.${isSupabaseConfigured ? '' : ' (로컬 저장 모드)'}</span>
-              </div>
-              ${state.obError ? `<p class="mt-2 text-xs font-medium text-hotel-rose">${esc(state.obError)}</p>` : ''}
+              ${state.obError ? `<p class="mt-2 text-xs font-medium text-status-todo-text">${esc(state.obError)}</p>` : ''}
             </section>
 
             <button type="submit" class="flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-4 text-sm font-semibold text-white shadow-card active:scale-[0.99]">
               <i data-lucide="sparkles" class="h-4 w-4 text-hotel-gold"></i>
-              내 맞춤 학습 시작하기
+              학습 시작하기
             </button>
           </form>
         </div>
       </div>`;
   }
 
-  function renderHome(profile, currentDay, schedule, items) {
-    const today = schedule[currentDay - 1] || schedule[0];
-    const dayItems = items.filter((i) => i.day === currentDay);
-    const previewItems = (dayItems.length > 0 ? dayItems : items).slice(0, 5);
-    const completedToday = (dayItems.length > 0 ? dayItems : items.slice(0, 15)).filter((i) => i.status === 'mastered').length;
-    const targetToday =
-      profile.goalPeriod === 'daily'
-        ? Math.max(1, profile.goalWordCount + profile.goalSentenceCount)
-        : Math.max(1, dayItems.length || 15);
-    const pct = Math.min(100, Math.round((completedToday / targetToday) * 100));
-    const reviewCount = items.filter((i) => i.status === 'review').length;
-    const completedDays = schedule.filter((d) => d.status === 'completed').length;
-    const periodLabel = profile.goalPeriod === 'daily' ? '일' : profile.goalPeriod === 'weekly' ? '주' : '월';
-    const calcRate = (t) => {
-      const arr = items.filter((i) => i.type === t);
-      return arr.length ? Math.round((arr.filter((i) => i.status === 'mastered').length / arr.length) * 100) : 0;
-    };
-    const ctaTab = today.role === 'sunday_test' ? 'test' : today.role === 'monday_review' ? 'review' : 'study';
-    const ctaText =
-      today.role === 'sunday_test'
-        ? `${today.week} 일요일 주간 테스트 시작`
-        : today.role === 'monday_review'
-          ? `${today.week} 월요일 오답 · 3줄 영작 시작`
-          : `Day ${currentDay} 오늘의 학습 시작하기`;
+  // ---------------------------------------------------------------------------
+  // 2. Home View (Slim Hero Progress + CTA + Week Cards, NO Bottom Tabs)
+  // ---------------------------------------------------------------------------
+  function renderHome(profile, allItems) {
+    const { weeks, totalWeeks, currentWeekNum } = buildWeeks(profile);
+    const weekStatsList = weeks.map((w) => ({
+      week: w,
+      stats: getWeekStats(w, profile, allItems),
+    }));
 
-    const testedWeeks = Object.values(state.bundle.weeklyTests).sort((a, b) => a.week.localeCompare(b.week));
+    // 총진도율 = 전체 주차별 진도율 평균
+    const avgProgress = weekStatsList.length
+      ? Math.round(
+          weekStatsList.reduce((acc, item) => acc + item.stats.percent, 0) /
+            weekStatsList.length
+        )
+      : 0;
+
+    const currentEntry =
+      weekStatsList.find((x) => x.week.weekNum === currentWeekNum) || weekStatsList[0];
+    const dDay = getDDay(profile.endDate);
+    const dDayText = dDay > 0 ? `D-${dDay}` : dDay === 0 ? 'D-DAY' : `D+${Math.abs(dDay)}`;
+    const completedWeeksCount = weekStatsList.filter((x) => x.stats.isWeekCompleted).length;
 
     return `
-      <div class="space-y-5 pb-4">
+      <div class="space-y-5 pb-10">
+        <!-- Top Minimal Header: Logo + [테마] + [설정] -->
         <header class="flex items-center justify-between pt-1">
-          <div>
+          <button type="button" data-action="open-onboarding" class="text-left active:opacity-75">
             <p class="font-serif-brand text-xl font-semibold tracking-[0.14em] text-hotel-navy">MAISON 365</p>
-            <p class="text-[11px] font-medium text-hotel-muted">${formatDisplayDate(today.date)} · ${today.week}</p>
-          </div>
-          <button type="button" data-action="open-settings"
-            class="inline-flex items-center gap-1.5 rounded-full border border-hotel-line bg-white px-3.5 py-2 text-xs font-semibold text-hotel-navy shadow-soft">
-            <i data-lucide="settings-2" class="h-3.5 w-3.5 text-hotel-gold"></i>
-            정보 수정
+            <p class="text-[11px] font-medium text-hotel-muted">${formatDisplayDate(profile.targetDate)} ~ ${formatDisplayDate(profile.endDate)}</p>
           </button>
+          <div class="flex items-center gap-1.5">
+            <button type="button" data-action="open-theme"
+              class="inline-flex items-center gap-1 rounded-full border border-hotel-line bg-white px-3 py-1.5 text-xs font-semibold text-hotel-navy shadow-soft">
+              <i data-lucide="sliders-horizontal" class="h-3.5 w-3.5 text-hotel-gold"></i>
+              테마
+            </button>
+            <button type="button" data-action="open-settings"
+              class="inline-flex items-center gap-1 rounded-full border border-hotel-line bg-white px-3 py-1.5 text-xs font-semibold text-hotel-navy shadow-soft">
+              <i data-lucide="settings-2" class="h-3.5 w-3.5 text-hotel-navy"></i>
+              설정
+            </button>
+          </div>
         </header>
 
-        <section class="rounded-3xl border border-hotel-line bg-white p-5 shadow-card">
+        <!-- Hero Card: 총 진도율(주차 평균) + 바로 학습 CTA -->
+        <section class="rounded-3xl border border-hotel-gold/35 bg-white p-5 shadow-card">
           <div class="flex items-center justify-between">
-            <span class="text-[11px] font-semibold uppercase tracking-[0.12em] text-hotel-gold">My Goal Dashboard</span>
-            <span class="rounded-full bg-hotel-navy-soft px-2.5 py-0.5 text-[11px] font-semibold text-hotel-navy">Day ${currentDay} / 365</span>
+            <span class="rounded-full bg-hotel-gold-soft px-2.5 py-1 text-[11px] font-bold text-hotel-gold">${dDayText} · 총 ${totalWeeks}주 과정</span>
+            <span class="text-xs font-semibold text-hotel-muted">완료 ${completedWeeksCount} / ${totalWeeks}주</span>
           </div>
-          <h1 class="mt-1.5 text-base font-bold text-hotel-navy">현재 내 목표 대시보드</h1>
-          <dl class="mt-4 divide-y divide-hotel-line/70 text-[13px]">
-            <div class="flex items-center justify-between py-2.5">
-              <dt class="text-hotel-muted">목표일 (시작일)</dt>
-              <dd class="font-semibold text-hotel-navy">${formatDisplayDate(profile.targetDate)}</dd>
-            </div>
-            <div class="flex items-center justify-between py-2.5">
-              <dt class="text-hotel-muted">주기별 목표</dt>
-              <dd class="font-semibold text-hotel-navy">${periodLabel} · 단어 ${profile.goalWordCount}개 / 문장 ${profile.goalSentenceCount}개</dd>
-            </div>
-            <div class="flex items-start justify-between gap-3 py-2.5">
-              <dt class="shrink-0 text-hotel-muted">설정 테마</dt>
-              <dd class="flex flex-wrap justify-end gap-1">
-                ${(profile.selectedThemes || []).slice(0, 2).map((t) => `<span class="rounded-md bg-hotel-gold-soft px-2 py-0.5 text-[11px] font-medium text-hotel-navy">${esc(t.split(' · ')[0])}</span>`).join('')}
-                ${profile.selectedThemes.length > 2 ? `<span class="rounded-md bg-hotel-surface px-2 py-0.5 text-[11px] text-hotel-muted">+${profile.selectedThemes.length - 2}</span>` : ''}
-              </dd>
-            </div>
-            <div class="flex items-center justify-between pt-2.5">
-              <dt class="text-hotel-muted">이메일</dt>
-              <dd class="truncate max-w-[210px] font-medium text-hotel-navy">${esc(profile.email)}</dd>
-            </div>
-          </dl>
-        </section>
 
-        <section class="rounded-3xl border border-hotel-gold/35 bg-hotel-gold-soft/45 p-5">
-          <div class="flex items-end justify-between">
+          <div class="mt-4 flex items-end justify-between">
             <div>
-              <p class="text-xs font-semibold text-hotel-gold">오늘의 진도율</p>
-              <p class="mt-0.5 text-[13px] font-medium text-hotel-navy">${esc(today.theme)}</p>
+              <p class="text-xs font-semibold text-hotel-muted">전체 총 진도율 (주차 평균)</p>
+              <p class="mt-1 text-sm font-medium text-hotel-navy">
+                일일 목표 · 단어 ${profile.goalWordCount}개 / 문장 ${profile.goalSentenceCount}개
+              </p>
             </div>
-            <p class="font-serif-brand text-3xl font-bold leading-none text-hotel-navy">${pct}<span class="ml-0.5 font-sans text-sm font-semibold text-hotel-gold">%</span></p>
+            <p class="font-serif-brand text-4xl font-bold leading-none text-hotel-navy">
+              ${avgProgress}<span class="ml-0.5 font-sans text-base font-semibold text-hotel-gold">%</span>
+            </p>
           </div>
-          <div class="mt-3.5 h-2 w-full overflow-hidden rounded-full bg-white">
-            <div class="h-full rounded-full bg-hotel-gold transition-all" style="width:${pct}%"></div>
+
+          <div class="mt-3.5 h-2.5 w-full overflow-hidden rounded-full bg-hotel-surface">
+            <div class="h-full rounded-full bg-hotel-navy transition-all duration-500" style="width:${avgProgress}%"></div>
           </div>
-          <div class="mt-2 flex items-center justify-between text-[11px] text-hotel-muted">
-            <span>완료 <strong class="text-hotel-navy">${completedToday}</strong> / 목표 ${targetToday}항목</span>
-            <span>재암기 대기 ${reviewCount}개</span>
-          </div>
-          <button type="button" data-nav="${ctaTab}" data-day="${currentDay}"
-            class="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white shadow-soft">
-            ${esc(ctaText)}
+
+          <button type="button" data-open-week="${currentEntry.week.weekNum}"
+            class="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white shadow-soft active:scale-[0.99]">
+            ${currentEntry.week.weekNum}주차 학습 이어하기 (${currentEntry.stats.percent}%)
             <i data-lucide="arrow-right" class="h-4 w-4 text-hotel-gold"></i>
           </button>
         </section>
 
-        ${
-          currentDay > 28
-            ? `<button type="button" data-nav="study" data-day="${currentDay - 28}"
-                class="flex w-full items-center justify-between rounded-2xl border border-hotel-rose/25 bg-hotel-rose-soft px-4 py-3 text-left">
-                <div class="flex items-center gap-2.5">
-                  <i data-lucide="rotate-ccw" class="h-4 w-4 text-hotel-rose"></i>
-                  <div>
-                    <p class="text-xs font-semibold text-hotel-rose">4주 전 장기 복습 알림 (Day ${currentDay - 28})</p>
-                    <p class="text-[11px] text-hotel-muted">탭해서 4주 전 학습을 빠르게 복습하세요.</p>
-                  </div>
-                </div>
-                <i data-lucide="chevron-right" class="h-4 w-4 text-hotel-rose"></i>
-              </button>`
-            : ''
-        }
-
-        <section>
-          <div class="mb-3 flex items-center justify-between">
+        <!-- Slang Roulette Quick Banner -->
+        <button type="button" data-action="open-slang"
+          class="flex w-full items-center justify-between rounded-2xl border border-hotel-line bg-hotel-gold-soft/45 px-4 py-3 text-left transition active:scale-[0.99]">
+          <div class="flex items-center gap-2.5">
+            <span class="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-hotel-gold shadow-sm">
+              <i data-lucide="dices" class="h-4 w-4"></i>
+            </span>
             <div>
-              <h2 class="text-sm font-bold text-hotel-navy">설정에 맞춘 오늘의 영어 공부</h2>
-              <p class="text-[11px] text-hotel-muted">발음을 듣고 원터치로 암기 상태를 체크하세요</p>
+              <p class="text-xs font-bold text-hotel-navy">오늘의 슬랭 룰렛 뽑기</p>
+              <p class="text-[11px] text-hotel-muted">바 · 세일즈 원어민 슬랭 1~2개 랜덤 복습</p>
             </div>
-            <button type="button" data-nav="study" data-day="${currentDay}" class="text-xs font-semibold text-hotel-gold">전체 보기</button>
           </div>
+          <i data-lucide="chevron-right" class="h-4 w-4 text-hotel-gold"></i>
+        </button>
+
+        <!-- Weekly Curriculum Cards -->
+        <section class="space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-bold text-hotel-navy">주차별 학습 로드맵</h2>
+            <span class="text-[11px] text-hotel-muted">주차를 탭해 학습 · 테스트 시작</span>
+          </div>
+
           <div class="space-y-2.5">
-            ${previewItems
-              .map((item) => {
-                const tb = item.type === 'word' ? 'bg-hotel-navy-soft text-hotel-navy' : item.type === 'sentence' ? 'bg-hotel-gold-soft text-hotel-gold' : 'bg-hotel-rose-soft text-hotel-rose';
-                const tl = item.type === 'word' ? '단어' : item.type === 'sentence' ? '예문' : '슬랭';
-                const sl = item.status === 'mastered' ? '완료' : item.status === 'learning' ? '암기중' : item.status === 'review' ? '재암기' : '미암기';
-                const sc = item.status === 'mastered' ? 'bg-hotel-navy text-white' : item.status === 'learning' ? 'bg-hotel-gold-soft text-hotel-gold border border-hotel-gold/40' : item.status === 'review' ? 'bg-hotel-rose-soft text-hotel-rose border border-hotel-rose/30' : 'bg-hotel-surface text-hotel-muted border border-hotel-line';
+            ${weekStatsList
+              .map(({ week, stats }) => {
+                const isGreen = stats.isWeekCompleted || stats.percent === 100;
+                const cardClass = isGreen
+                  ? 'border-status-done-border bg-status-done-bg/70'
+                  : week.isCurrent
+                    ? 'border-hotel-gold bg-white shadow-card'
+                    : 'border-hotel-line bg-white shadow-soft';
+                const badgeClass = isGreen
+                  ? 'bg-status-done-text text-white'
+                  : 'bg-status-todo-bg text-status-todo-text border border-status-todo-border';
+                const badgeLabel = isGreen ? '완료' : '진행중';
+
                 return `
-                  <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                    <div class="flex items-start justify-between gap-2">
-                      <div class="min-w-0 flex-1">
-                        <div class="flex items-center gap-2">
-                          <span class="rounded-md px-2 py-0.5 text-[10px] font-semibold ${tb}">${tl}</span>
-                          <button type="button" data-speak="${esc(item.english)}" class="inline-flex items-center gap-1 text-[11px] font-medium text-hotel-muted">
-                            <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
-                          </button>
-                        </div>
-                        <p class="mt-1.5 text-[15px] font-semibold text-hotel-navy">${esc(item.english)}</p>
-                        <p class="mt-0.5 text-xs text-hotel-muted">${esc(item.korean)}</p>
+                  <button type="button" data-open-week="${week.weekNum}"
+                    class="w-full rounded-2xl border p-4 text-left transition active:scale-[0.99] ${cardClass}">
+                    <div class="flex items-center justify-between">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="font-serif-brand text-lg font-bold ${isGreen ? 'text-status-done-text' : 'text-hotel-navy'}">${week.weekNum}주차</span>
+                        <span class="text-[11px] text-hotel-muted">${formatShortDate(week.startDate)} ~ ${formatShortDate(week.endDate)}</span>
+                        ${week.isCurrent && !isGreen ? '<span class="rounded-full bg-hotel-gold-soft px-2 py-0.5 text-[10px] font-bold text-hotel-gold">이번 주</span>' : ''}
+                        ${week.isCustomTheme ? '<span class="rounded-full bg-hotel-navy-soft px-2 py-0.5 text-[10px] font-bold text-hotel-navy">맞춤 테마</span>' : ''}
                       </div>
-                      <button type="button" data-cycle-status="${esc(item.id)}" class="shrink-0 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold ${sc}">${sl}</button>
+                      <span class="rounded-full px-2.5 py-0.5 text-[10px] font-bold ${badgeClass}">${badgeLabel}</span>
                     </div>
-                  </div>`;
+
+                    <!-- Mini Progress Bar -->
+                    <div class="mt-3 flex items-center gap-2.5">
+                      <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-white/90">
+                        <div class="h-full rounded-full ${isGreen ? 'bg-status-done-text' : 'bg-hotel-gold'}" style="width:${stats.percent}%"></div>
+                      </div>
+                      <span class="text-xs font-bold ${isGreen ? 'text-status-done-text' : 'text-hotel-navy'}">${stats.percent}%</span>
+                    </div>
+
+                    <!-- Day Dots + Test Score -->
+                    <div class="mt-2.5 flex items-center justify-between text-[11px]">
+                      <div class="flex items-center gap-1">
+                        ${stats.dayStats
+                          .map(
+                            (ds, i) => `
+                          <span class="rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                            ds.isDone
+                              ? 'bg-status-done-bg text-status-done-text border border-status-done-border'
+                              : 'bg-status-todo-bg text-status-todo-text border border-status-todo-border'
+                          }">${esc(week.days[i].shortTheme.slice(0, 2))}</span>`
+                          )
+                          .join('')}
+                      </div>
+                      ${
+                        stats.testRecord
+                          ? `<span class="font-semibold text-status-done-text">테스트 ${stats.testRecord.scorePercent}%</span>`
+                          : `<span class="text-hotel-muted">테스트 미응시</span>`
+                      }
+                    </div>
+                  </button>`;
               })
               .join('')}
           </div>
         </section>
-
-        <section class="rounded-3xl border border-hotel-line bg-white p-5 shadow-soft">
-          <div class="flex items-center justify-between">
-            <h2 class="text-sm font-bold text-hotel-navy">전체 진도율 KPI</h2>
-            <button type="button" data-action="open-schedule" class="inline-flex items-center gap-1 text-xs font-semibold text-hotel-gold">
-              <i data-lucide="calendar-days" class="h-3.5 w-3.5"></i> 365일 스케줄
-            </button>
-          </div>
-          <div class="mt-4 grid grid-cols-4 gap-2 text-center">
-            <div class="rounded-2xl bg-hotel-surface p-2.5"><p class="text-[10px] text-hotel-muted">365일</p><p class="mt-1 font-serif-brand text-lg font-bold text-hotel-navy">${Math.round((completedDays / 365) * 100)}%</p></div>
-            <div class="rounded-2xl bg-hotel-navy-soft p-2.5"><p class="text-[10px] text-hotel-navy/70">단어</p><p class="mt-1 font-serif-brand text-lg font-bold text-hotel-navy">${calcRate('word')}%</p></div>
-            <div class="rounded-2xl bg-hotel-gold-soft p-2.5"><p class="text-[10px] text-hotel-gold">예문</p><p class="mt-1 font-serif-brand text-lg font-bold text-hotel-gold">${calcRate('sentence')}%</p></div>
-            <div class="rounded-2xl bg-hotel-rose-soft p-2.5"><p class="text-[10px] text-hotel-rose">슬랭</p><p class="mt-1 font-serif-brand text-lg font-bold text-hotel-rose">${calcRate('slang')}%</p></div>
-          </div>
-          ${
-            testedWeeks.length
-              ? `<div class="mt-4 border-t border-hotel-line pt-4">
-                  <p class="mb-2 text-xs font-semibold text-hotel-navy">주간 테스트 기록</p>
-                  <div class="space-y-1.5">
-                    ${testedWeeks
-                      .map(
-                        (r) => `<div class="flex items-center justify-between rounded-xl bg-hotel-surface px-3 py-2 text-xs">
-                          <span class="font-semibold text-hotel-navy">${esc(r.week)}</span>
-                          <div class="flex items-center gap-3">
-                            <span class="font-bold text-hotel-gold">${r.scorePercent}%</span>
-                            <span class="text-[11px] ${r.mondayCompleted ? 'text-hotel-navy font-medium' : 'text-hotel-muted'}">${r.mondayCompleted ? '월요일 완료' : '오답 대기'}</span>
-                          </div>
-                        </div>`
-                      )
-                      .join('')}
-                  </div>
-                </div>`
-              : ''
-          }
-        </section>
       </div>`;
   }
 
-  function renderStudy(profile, schedule, items) {
-    const dayMeta = schedule[state.selectedDay - 1] || schedule[0];
-    const q = state.studySearch.trim().toLowerCase();
-    const dayAll = items.filter((i) => i.day === state.selectedDay);
-    const filtered = items.filter((i) => {
-      if (!q && i.day !== state.selectedDay) return false;
-      if (state.studyType !== 'all' && i.type !== state.studyType) return false;
-      if (state.studyStatus !== 'all' && i.status !== state.studyStatus) return false;
-      if (q) return i.english.toLowerCase().includes(q) || i.korean.toLowerCase().includes(q) || i.tip.toLowerCase().includes(q);
-      return true;
-    });
-    const statusBtns = [
-      { v: 'unstudied', l: '미암기' },
-      { v: 'learning', l: '암기중' },
-      { v: 'mastered', l: '완료' },
-      { v: 'review', l: '재암기' },
-    ];
-    const stBtnClass = (v, active) => {
-      if (!active) return 'border-hotel-line bg-white text-hotel-muted';
-      if (v === 'mastered') return 'border-hotel-navy bg-hotel-navy text-white';
-      if (v === 'learning') return 'border-hotel-gold bg-hotel-gold text-white';
-      if (v === 'review') return 'border-hotel-rose bg-hotel-rose text-white';
-      return 'border-hotel-navy/40 bg-hotel-navy-soft text-hotel-navy';
-    };
-    const tbClass = (t) => (t === 'word' ? 'bg-hotel-navy-soft text-hotel-navy' : t === 'sentence' ? 'bg-hotel-gold-soft text-hotel-gold' : 'bg-hotel-rose-soft text-hotel-rose');
+  // ---------------------------------------------------------------------------
+  // 3. Week Detail & Study View (Compact 2-State Side Buttons + Flow CTAs)
+  // ---------------------------------------------------------------------------
+  function renderWeekView(profile, allItems) {
+    const { weeks } = buildWeeks(profile);
+    const weekObj = weeks.find((w) => w.weekNum === state.activeWeekNum) || weeks[0];
+    const stats = getWeekStats(weekObj, profile, allItems);
+    const currentDayObj = weekObj.days[state.activeSlotIndex] || weekObj.days[0];
+    const group = getItemsForWeekSlot(weekObj.weekNum, currentDayObj.slotIndex, profile, allItems);
+    const reviewInDayCount = group.all.filter((i) => i.status === 'review').length;
+    const list = state.studyOnlyReview
+      ? group.all.filter((i) => i.status === 'review')
+      : group.all;
 
-    let bodyHtml = '';
-    if (filtered.length === 0) {
-      bodyHtml = `
-        <div class="rounded-3xl border border-dashed border-hotel-line bg-white p-8 text-center">
-          <p class="text-sm font-semibold text-hotel-navy">Day ${state.selectedDay}에 표시할 항목이 없습니다.</p>
-          <p class="mt-1 text-xs text-hotel-muted">Day 1~5(W01) 및 Day 8(W02) 시드를 보거나 우측 [+ 추가] 버튼으로 직접 등록해 보세요.</p>
-          <button type="button" data-study-day="1" class="mt-4 rounded-xl bg-hotel-navy px-4 py-2 text-xs font-semibold text-white">Day 1로 이동</button>
+    let contentHtml = '';
+    if (list.length === 0 && state.studyOnlyReview) {
+      contentHtml = `
+        <div class="rounded-3xl border border-status-done-border bg-status-done-bg/50 p-6 text-center">
+          <p class="text-sm font-bold text-status-done-text">재암기 항목이 없습니다</p>
+          <p class="mt-1 text-xs text-hotel-muted">이 날의 헷갈리는 표현을 모두 정리하셨어요.</p>
+          <button type="button" data-study-filter="all" class="mt-3.5 rounded-xl bg-hotel-navy px-4 py-2 text-xs font-semibold text-white">전체 항목 보기</button>
         </div>`;
     } else if (state.studyMode === 'list') {
-      bodyHtml = `<div class="space-y-2.5">
-        ${filtered
-          .map((item) => {
-            const isOpen = state.studyExpandedId === item.id;
-            return `
-              <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                <div class="flex items-start justify-between gap-2">
-                  <button type="button" data-expand="${esc(item.id)}" class="min-w-0 flex-1 text-left">
-                    <div class="flex items-center gap-1.5">
-                      <span class="rounded-md px-2 py-0.5 text-[10px] font-bold ${tbClass(item.type)}">${item.type === 'word' ? '단어' : item.type === 'sentence' ? '예문' : '슬랭'}</span>
-                      ${item.safetyTag ? `<span class="rounded-md bg-hotel-surface px-2 py-0.5 text-[10px] text-hotel-muted">${esc(item.safetyTag)}</span>` : ''}
+      contentHtml = `
+        <div class="space-y-2">
+          ${list
+            .map((item) => {
+              const isOpen = state.studyExpandedId === item.id;
+              const isDone = item.status === 'mastered';
+              const isReview = item.status === 'review';
+              const typeBadge =
+                item.type === 'word'
+                  ? 'bg-hotel-navy-soft text-hotel-navy'
+                  : item.type === 'sentence'
+                    ? 'bg-hotel-gold-soft text-hotel-gold'
+                    : 'bg-hotel-rose-soft text-hotel-rose';
+              const typeLabel =
+                item.type === 'word' ? '단어' : item.type === 'sentence' ? '예문' : '슬랭';
+
+              return `
+                <div class="rounded-2xl border px-3.5 py-3 transition ${
+                  isDone
+                    ? 'border-status-done-border bg-status-done-bg/50'
+                    : isReview
+                      ? 'border-status-todo-border bg-status-todo-bg/50'
+                      : 'border-hotel-line bg-white'
+                }">
+                  <div class="flex items-center justify-between gap-2.5">
+                    <!-- Left: Text Content -->
+                    <button type="button" data-expand="${esc(item.id)}" class="min-w-0 flex-1 text-left">
+                      <div class="flex items-center gap-1.5">
+                        <span class="rounded px-1.5 py-0.5 text-[10px] font-bold ${typeBadge}">${typeLabel}</span>
+                        <span data-speak="${esc(item.english)}" class="inline-flex items-center text-hotel-gold p-0.5" title="발음 듣기">
+                          <i data-lucide="volume-2" class="h-3.5 w-3.5"></i>
+                        </span>
+                      </div>
+                      <p class="mt-1 text-[14px] font-semibold leading-snug text-hotel-navy">${esc(item.english)}</p>
+                      <p class="mt-0.5 text-xs text-hotel-muted">${esc(item.korean)}</p>
+                    </button>
+
+                    <!-- Right: Compact 2-State Buttons (완료 연초록 / 재암기 연빨강) -->
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-set-status="${esc(item.id)}" data-val="mastered"
+                        class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
+                          isDone
+                            ? 'border-status-done-text bg-status-done-text text-white'
+                            : 'border-status-done-border bg-status-done-bg text-status-done-text'
+                        }">
+                        완료
+                      </button>
+                      <button type="button" data-set-status="${esc(item.id)}" data-val="review"
+                        class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
+                          isReview
+                            ? 'border-status-todo-text bg-status-todo-text text-white'
+                            : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'
+                        }">
+                        재암기
+                      </button>
                     </div>
-                    <p class="mt-1.5 text-[15px] font-semibold text-hotel-navy">${esc(item.english)}</p>
-                    <p class="mt-0.5 text-xs text-hotel-muted">${esc(item.korean)}</p>
-                  </button>
-                  <div class="flex shrink-0 items-center gap-1">
-                    <button type="button" data-speak="${esc(item.english)}" class="flex h-8 w-8 items-center justify-center rounded-full border border-hotel-line bg-hotel-surface text-hotel-gold"><i data-lucide="volume-2" class="h-4 w-4"></i></button>
-                    <button type="button" data-expand="${esc(item.id)}" class="flex h-8 w-8 items-center justify-center text-hotel-muted"><i data-lucide="${isOpen ? 'chevron-up' : 'chevron-down'}" class="h-4 w-4"></i></button>
                   </div>
-                </div>
-                ${isOpen ? `<div class="mt-3 rounded-xl bg-hotel-surface p-3 text-xs leading-relaxed"><p class="font-semibold text-hotel-navy">${esc(item.meta)}</p><p class="mt-1 text-hotel-muted">${esc(item.tip)}</p></div>` : ''}
-                <div class="mt-3 grid grid-cols-4 gap-1.5 border-t border-hotel-line/60 pt-3">
-                  ${statusBtns.map((b) => `<button type="button" data-set-status="${esc(item.id)}" data-val="${b.v}" class="rounded-xl border py-1.5 text-[11px] font-semibold ${stBtnClass(b.v, item.status === b.v)}">${b.l}</button>`).join('')}
-                </div>
-              </div>`;
-          })
-          .join('')}
-      </div>`;
-    } else {
-      const idx = Math.min(state.fcIndex, filtered.length - 1);
-      const card = filtered[idx];
-      bodyHtml = `
-        <div class="space-y-4">
+
+                  ${
+                    isOpen
+                      ? `<div class="mt-2.5 rounded-xl bg-white/85 px-3 py-2 text-[11px] leading-relaxed border border-hotel-line/60">
+                          <p class="font-semibold text-hotel-navy">${esc(item.meta)}</p>
+                          <p class="mt-0.5 text-hotel-muted">${esc(item.tip)}</p>
+                        </div>`
+                      : ''
+                  }
+                </div>`;
+            })
+            .join('')}
+        </div>`;
+    } else if (list.length > 0) {
+      const idx = Math.min(state.fcIndex, list.length - 1);
+      const card = list[idx];
+      const isDone = card.status === 'mastered';
+      const isReview = card.status === 'review';
+      contentHtml = `
+        <div class="space-y-3">
           <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold text-hotel-navy">${idx + 1} / ${filtered.length}</span>
-            <button type="button" data-action="fc-toggle-hide" class="inline-flex items-center gap-1 rounded-full border border-hotel-line bg-white px-3 py-1 text-[11px] font-semibold text-hotel-navy">
-              <i data-lucide="${state.fcHide === 'korean' ? 'eye-off' : 'eye'}" class="h-3 w-3 text-hotel-gold"></i>
-              ${state.fcHide === 'korean' ? '뜻 가리기' : '영어 가리기'}
+            <span class="font-semibold text-hotel-navy">${idx + 1} / ${list.length}</span>
+            <button type="button" data-action="fc-toggle-hide" class="rounded-full border border-hotel-line bg-white px-3 py-1 text-[11px] font-semibold text-hotel-navy">
+              ${state.fcHide === 'korean' ? '뜻 가리기 중' : '영어 가리기 중'}
             </button>
           </div>
-          <div data-action="fc-flip" class="flex min-h-[280px] cursor-pointer flex-col justify-between rounded-3xl border border-hotel-gold/40 bg-white p-6 shadow-card">
+          <div data-action="fc-flip" class="flex min-h-[250px] cursor-pointer flex-col justify-between rounded-3xl border border-hotel-gold/40 bg-white p-5 shadow-card">
             <div class="flex items-center justify-between">
-              <span class="rounded-full px-3 py-1 text-[11px] font-bold ${tbClass(card.type)}">${card.type === 'word' ? '단어' : card.type === 'sentence' ? '예문' : '슬랭'}</span>
-              <button type="button" data-speak="${esc(card.english)}" class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-3 py-1.5 text-xs font-semibold text-hotel-navy">
-                <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> ${profile.ttsAccent === 'en-US' ? 'US' : 'UK'} ${Number(profile.ttsRate).toFixed(1)}x
+              <span class="rounded-full bg-hotel-navy-soft px-2.5 py-0.5 text-[11px] font-bold text-hotel-navy">
+                ${card.type === 'word' ? '단어' : card.type === 'sentence' ? '예문' : '슬랭'}
+              </span>
+              <button type="button" data-speak="${esc(card.english)}" class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-3 py-1 text-xs font-semibold text-hotel-navy">
+                <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
               </button>
             </div>
-            <div class="my-6 text-center">
+            <div class="my-5 text-center">
               ${
                 state.fcHide === 'korean'
                   ? `<p class="text-xl font-bold text-hotel-navy">${esc(card.english)}</p>
-                     <p class="mt-1.5 text-xs text-hotel-muted">${esc(card.meta)}</p>
-                     ${state.fcRevealed ? `<div class="mt-5 rounded-2xl bg-hotel-surface p-4 text-left"><p class="text-sm font-semibold text-hotel-navy">${esc(card.korean)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-6 text-xs font-medium text-hotel-gold">카드를 탭해 뜻과 실전 팁 확인</p>`}`
+                     ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-sm font-semibold text-hotel-navy">${esc(card.korean)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 뜻 확인하기</p>`}`
                   : `<p class="text-lg font-bold text-hotel-navy">${esc(card.korean)}</p>
-                     ${state.fcRevealed ? `<div class="mt-5 rounded-2xl bg-hotel-surface p-4 text-left"><p class="text-base font-bold text-hotel-navy">${esc(card.english)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.meta)} · ${esc(card.tip)}</p></div>` : `<p class="mt-6 text-xs font-medium text-hotel-gold">카드를 탭해 영어 정답 확인</p>`}`
+                     ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-base font-bold text-hotel-navy">${esc(card.english)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 영어 정답 확인</p>`}`
               }
             </div>
-            <div class="grid grid-cols-4 gap-1.5">
-              ${statusBtns.map((b) => `<button type="button" data-set-status="${esc(card.id)}" data-val="${b.v}" class="rounded-xl border py-2 text-[11px] font-semibold ${stBtnClass(b.v, card.status === b.v)}">${b.l}</button>`).join('')}
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" data-set-status="${esc(card.id)}" data-val="mastered" class="rounded-xl border py-2.5 text-xs font-bold ${isDone ? 'border-status-done-text bg-status-done-text text-white' : 'border-status-done-border bg-status-done-bg text-status-done-text'}">완료</button>
+              <button type="button" data-set-status="${esc(card.id)}" data-val="review" class="rounded-xl border py-2.5 text-xs font-bold ${isReview ? 'border-status-todo-text bg-status-todo-text text-white' : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'}">재암기</button>
             </div>
           </div>
-          <div class="flex gap-3">
-            <button type="button" data-action="fc-prev" ${idx === 0 ? 'disabled' : ''} class="flex-1 rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy disabled:opacity-40">이전 카드</button>
-            <button type="button" data-action="fc-next" ${idx >= filtered.length - 1 ? 'disabled' : ''} class="flex-1 rounded-2xl bg-hotel-navy py-3 text-xs font-semibold text-white disabled:opacity-40">다음 카드</button>
+          <div class="flex gap-2.5">
+            <button type="button" data-action="fc-prev" ${idx === 0 ? 'disabled' : ''} class="flex-1 rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy disabled:opacity-40">이전</button>
+            <button type="button" data-action="fc-next" ${idx >= list.length - 1 ? 'disabled' : ''} class="flex-1 rounded-2xl bg-hotel-navy py-3 text-xs font-semibold text-white disabled:opacity-40">다음</button>
           </div>
         </div>`;
     }
 
+    const wrongCount = stats.testRecord
+      ? stats.testRecord.answers.filter((a) => a.result === 'X').length
+      : 0;
+
     return `
-      <div class="space-y-4 pb-4">
-        <header class="rounded-3xl border border-hotel-line bg-white p-4 shadow-soft">
-          <div class="flex items-center justify-between">
-            <button type="button" data-study-day="${Math.max(1, state.selectedDay - 1)}" class="flex h-9 w-9 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="chevron-left" class="h-4 w-4"></i></button>
-            <div class="text-center">
-              <div class="flex items-center justify-center gap-1.5">
-                <span class="font-serif-brand text-lg font-bold text-hotel-navy">Day ${state.selectedDay}</span>
-                <span class="rounded-full bg-hotel-gold-soft px-2 py-0.5 text-[10px] font-bold text-hotel-gold">${dayMeta.week}</span>
-              </div>
-              <p class="text-[11px] text-hotel-muted">${formatDisplayDate(dayMeta.date)}</p>
-            </div>
-            <button type="button" data-study-day="${Math.min(365, state.selectedDay + 1)}" class="flex h-9 w-9 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="chevron-right" class="h-4 w-4"></i></button>
+      <div class="space-y-4 pb-10">
+        <!-- Back Header + 주차 진행도·테스트 초기화 -->
+        <header class="flex items-center justify-between gap-2 pt-1">
+          <button type="button" data-action="go-home" class="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-hotel-navy">
+            <i data-lucide="chevron-left" class="h-4 w-4"></i> 홈
+          </button>
+          <div class="text-center">
+            <p class="font-serif-brand text-lg font-bold text-hotel-navy">${weekObj.weekNum}주차 학습</p>
+            <p class="text-[11px] font-semibold ${stats.percent === 100 ? 'text-status-done-text' : 'text-hotel-gold'}">주차 진도율 ${stats.percent}%</p>
           </div>
-          <div class="mt-3 flex items-center justify-between gap-2 border-t border-hotel-line/70 pt-3">
-            <p class="truncate text-xs font-semibold text-hotel-navy">${esc(dayMeta.theme)}</p>
-            <div class="inline-flex shrink-0 rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
-              <button type="button" data-study-mode="list" class="rounded-lg px-2.5 py-1 text-[11px] font-semibold ${state.studyMode === 'list' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">리스트</button>
-              <button type="button" data-study-mode="flashcard" class="rounded-lg px-2.5 py-1 text-[11px] font-semibold ${state.studyMode === 'flashcard' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">카드</button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button type="button" data-action="reset-current-week" title="이 주차 진행도·테스트 초기화"
+              class="inline-flex items-center gap-1 rounded-xl border border-status-todo-border bg-status-todo-bg px-2 py-1.5 text-[11px] font-bold text-status-todo-text active:scale-95">
+              <i data-lucide="rotate-ccw" class="h-3 w-3"></i>
+              초기화
+            </button>
+            <div class="inline-flex rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
+              <button type="button" data-study-mode="list" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'list' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">리스트</button>
+              <button type="button" data-study-mode="flashcard" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'flashcard' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">카드</button>
             </div>
           </div>
         </header>
 
-        <div class="flex items-center gap-2">
-          <div class="relative flex-1">
-            <i data-lucide="search" class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-hotel-muted"></i>
-            <input id="study-search" type="text" value="${esc(state.studySearch)}" placeholder="전체 단어·예문·슬랭 검색..."
-              class="w-full rounded-2xl border border-hotel-line bg-white py-2.5 pl-9 pr-3 text-xs text-hotel-navy outline-none focus:border-hotel-gold" />
+        <!-- Weekly Day Category Chips (연초록 완료 / 연빨강 미완료) -->
+        <div class="no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
+          ${weekObj.days
+            .map((d, idx) => {
+              const ds = stats.dayStats[idx];
+              const isSelected = state.activeSlotIndex === idx;
+              const chipStyle = isSelected
+                ? 'border-hotel-navy bg-hotel-navy text-white shadow-sm'
+                : ds.isDone
+                  ? 'border-status-done-border bg-status-done-bg text-status-done-text'
+                  : 'border-status-todo-border bg-status-todo-bg text-status-todo-text';
+              return `
+                <button type="button" data-slot="${idx}"
+                  class="shrink-0 rounded-2xl border px-3 py-2 text-left transition ${chipStyle}">
+                  <p class="text-[10px] font-bold opacity-80">${d.weekday} · ${formatShortDate(d.date)}</p>
+                  <p class="text-xs font-bold">${d.shortTheme} ${ds.isDone ? '✓' : `${ds.percent}%`}</p>
+                </button>`;
+            })
+            .join('')}
+        </div>
+
+        <!-- Current Day Summary Strip + 이 주 테마 변경 버튼 -->
+        <div class="flex items-center justify-between gap-2 rounded-2xl bg-hotel-surface px-3.5 py-2.5 text-xs">
+          <div class="min-w-0 flex-1">
+            <p class="truncate font-semibold text-hotel-navy">${esc(currentDayObj.fullTheme)}</p>
+            <p class="text-[10px] font-medium text-hotel-muted">단어 ${group.words.length} · 예문 ${group.sentences.length} · 슬랭 ${group.slangs.length}</p>
           </div>
-          <button type="button" data-action="open-add-item" class="flex h-10 shrink-0 items-center gap-1 rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft px-3 text-xs font-semibold text-hotel-navy">
-            <i data-lucide="plus" class="h-3.5 w-3.5 text-hotel-gold"></i> 추가
+          <button type="button" data-action="open-week-theme"
+            class="inline-flex shrink-0 items-center gap-1 rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-hotel-navy shadow-sm active:scale-95">
+            <i data-lucide="sliders-horizontal" class="h-3 w-3 text-hotel-gold"></i>
+            ${weekObj.isCustomTheme ? '맞춤 테마' : '이 주 테마'}
           </button>
         </div>
 
-        <div class="space-y-2">
-          <div class="no-scrollbar flex gap-1.5 overflow-x-auto">
-            ${[
-              { id: 'all', l: `전체 ${dayAll.length}` },
-              { id: 'word', l: `단어 ${dayAll.filter((i) => i.type === 'word').length}` },
-              { id: 'sentence', l: `예문 ${dayAll.filter((i) => i.type === 'sentence').length}` },
-              { id: 'slang', l: `슬랭 ${dayAll.filter((i) => i.type === 'slang').length}` },
-            ]
-              .map((f) => `<button type="button" data-study-type="${f.id}" class="shrink-0 rounded-full px-3 py-1.5 text-xs font-semibold ${state.studyType === f.id ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-white text-hotel-muted'}">${f.l}</button>`)
-              .join('')}
-          </div>
-          <div class="no-scrollbar flex gap-1.5 overflow-x-auto">
-            ${[
-              { id: 'all', l: '상태 전체' },
-              { id: 'unstudied', l: '미암기' },
-              { id: 'learning', l: '암기중' },
-              { id: 'mastered', l: '완료' },
-              { id: 'review', l: '재암기' },
-            ]
-              .map((st) => `<button type="button" data-study-status="${st.id}" class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-medium ${state.studyStatus === st.id ? 'border border-hotel-gold bg-hotel-gold-soft text-hotel-navy' : 'bg-hotel-surface text-hotel-muted'}">${st.l}</button>`)
-              .join('')}
-          </div>
+        ${(() => {
+          const currentPoolKey = `${weekObj.weekCode}::${currentDayObj.fullTheme}`;
+          if (state.loadingPoolKeys[currentPoolKey]) {
+            return `<div class="flex items-center gap-2.5 rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft/50 px-3.5 py-2.5 text-xs text-hotel-navy">
+              <i data-lucide="sparkles" class="h-4 w-4 shrink-0 animate-pulse text-hotel-gold"></i>
+              <span>AI가 ${weekObj.weekNum}주차 '${esc(currentDayObj.shortTheme)}' 새 표현을 준비하고 있어요...</span>
+            </div>`;
+          }
+          if (sb && state.failedPoolKeys[currentPoolKey] && !(state.sharedPoolCache[currentPoolKey] && state.sharedPoolCache[currentPoolKey].length)) {
+            return `<div class="flex items-center justify-between gap-2 rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2 text-[11px] text-hotel-muted">
+              <span>기본 커리큘럼으로 표시 중입니다.</span>
+              <button type="button" data-action="retry-pool" data-pool-week="${esc(weekObj.weekCode)}" data-pool-theme="${esc(currentDayObj.fullTheme)}" class="shrink-0 font-semibold text-hotel-navy underline">AI 새 표현 불러오기</button>
+            </div>`;
+          }
+          return '';
+        })()}
+
+        <!-- 전체 / 재암기만 보기 필터 -->
+        <div class="flex items-center gap-1.5">
+          <button type="button" data-study-filter="all"
+            class="rounded-full px-3 py-1.5 text-xs font-semibold transition ${!state.studyOnlyReview ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-white text-hotel-muted'}">
+            전체 (${group.all.length})
+          </button>
+          <button type="button" data-study-filter="review"
+            class="rounded-full px-3 py-1.5 text-xs font-bold transition ${state.studyOnlyReview ? 'bg-status-todo-text text-white' : 'border border-status-todo-border bg-status-todo-bg text-status-todo-text'}">
+            재암기만 보기 (${reviewInDayCount})
+          </button>
         </div>
 
-        ${bodyHtml}
-      </div>`;
-  }
+        <!-- Study Cards -->
+        ${contentHtml}
 
-  function renderTest(items) {
-    const wkItems = items.filter((i) => i.week === state.testWeek);
-    const words = wkItems.filter((i) => i.type === 'word');
-    const sents = wkItems.filter((i) => i.type === 'sentence');
-    const slangs = wkItems.filter((i) => i.type === 'slang');
-    let ok = 0;
-    let ng = 0;
-    wkItems.forEach((i) => {
-      const r = state.testAnswers[i.id]?.result;
-      if (r === 'O') ok++;
-      if (r === 'X') ng++;
-    });
-    const score = wkItems.length ? Math.round((ok / wkItems.length) * 100) : 0;
-    const grade = score >= 90 ? '최우수' : score >= 75 ? '양호' : '복습 필요';
-
-    const oxBtns = (item) => {
-      const r = state.testAnswers[item.id]?.result;
-      return `
-        <div class="mt-2.5 grid grid-cols-2 gap-2">
-          <button type="button" data-test-ox="${esc(item.id)}" data-type="${item.type}" data-res="O" class="rounded-xl border py-2 text-xs font-bold ${r === 'O' ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white text-hotel-muted'}">맞음 (O)</button>
-          <button type="button" data-test-ox="${esc(item.id)}" data-type="${item.type}" data-res="X" class="rounded-xl border py-2 text-xs font-bold ${r === 'X' ? 'border-hotel-rose bg-hotel-rose text-white' : 'border-hotel-line bg-white text-hotel-muted'}">틀림 (X)</button>
-        </div>`;
-    };
-
-    return `
-      <div class="space-y-5 pb-4">
-        <header class="rounded-3xl border border-hotel-line bg-white p-5 shadow-card">
+        <!-- Flow Action Card: 학습 완료 → 테스트 보러가기 → 오답노트 작성하기 -->
+        <section class="mt-4 space-y-2.5 rounded-3xl border border-hotel-line bg-hotel-surface p-4">
           <div class="flex items-center justify-between">
-            <div>
-              <p class="text-[11px] font-semibold uppercase tracking-[0.12em] text-hotel-gold">Sunday Hybrid Test</p>
-              <h1 class="mt-0.5 text-base font-bold text-hotel-navy">일요일 주간 테스트</h1>
-            </div>
-            <select id="test-week-select" class="rounded-xl border border-hotel-line bg-hotel-surface px-3 py-1.5 text-xs font-bold text-hotel-navy">
-              ${['W01', 'W02'].map((w) => `<option value="${w}" ${state.testWeek === w ? 'selected' : ''}>${w} 주차</option>`).join('')}
-            </select>
+            <p class="text-xs font-bold text-hotel-navy">${weekObj.weekNum}주차 마무리 단계</p>
+            <span class="text-[11px] font-semibold ${stats.allDaysDone ? 'text-status-done-text' : 'text-status-todo-text'}">
+              ${stats.allDaysDone ? '모든 학습 완료!' : `남은 항목 ${stats.totalCount - stats.doneCount}개`}
+            </span>
           </div>
-          <div class="mt-4 grid grid-cols-4 gap-2 rounded-2xl bg-hotel-surface p-3 text-center">
-            <div><p class="text-[10px] text-hotel-muted">총 문항</p><p class="font-serif-brand text-lg font-bold text-hotel-navy">${wkItems.length}</p></div>
-            <div><p class="text-[10px] text-hotel-navy">정답 O</p><p class="font-serif-brand text-lg font-bold text-hotel-navy">${ok}</p></div>
-            <div><p class="text-[10px] text-hotel-rose">오답 X</p><p class="font-serif-brand text-lg font-bold text-hotel-rose">${ng}</p></div>
-            <div><p class="text-[10px] text-hotel-gold">종합 점수</p><p class="font-serif-brand text-lg font-bold text-hotel-gold">${score}%</p></div>
-          </div>
-          <div class="mt-3 flex items-center justify-between gap-2">
-            <button type="button" data-action="test-reveal-all" class="rounded-xl border px-3 py-2 text-xs font-semibold ${state.testRevealAll ? 'border-hotel-gold bg-hotel-gold-soft text-hotel-navy' : 'border-hotel-line bg-white text-hotel-muted'}">${state.testRevealAll ? '정답 공개 중' : '전체 정답 보기'}</button>
-            <button type="button" data-action="test-toggle-dir" class="rounded-xl border border-hotel-line bg-white px-3 py-2 text-xs font-semibold text-hotel-navy">Part 1: ${state.testDirection === 'en_to_ko' ? '영 → 한' : '한 → 영'}</button>
-          </div>
-          <div class="mt-3 flex items-center justify-between rounded-xl bg-hotel-gold-soft/60 px-3 py-2 text-xs">
-            <span class="font-semibold text-hotel-navy">현재 등급: ${grade}</span>
-            <span class="text-[11px] text-hotel-muted">90%↑ 최우수 · 75%↑ 양호</span>
-          </div>
-        </header>
 
-        <section class="space-y-2.5">
-          <h2 class="text-sm font-bold text-hotel-navy">Part 1. 단어 테스트 (${words.length}문항)</h2>
-          ${words
-            .map((item, idx) => {
-              const shown = state.testRevealAll || state.testRevealedMap[item.id];
-              const qText = state.testDirection === 'en_to_ko' ? item.english : item.korean;
-              const aText = state.testDirection === 'en_to_ko' ? item.korean : item.english;
-              return `
-                <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                  <div class="flex items-start justify-between gap-2">
-                    <div><span class="text-[10px] font-bold text-hotel-muted">Q${idx + 1} · Day ${item.day}</span><p class="mt-0.5 text-[15px] font-semibold text-hotel-navy">${esc(qText)}</p></div>
-                    <div class="flex gap-1">
-                      <button type="button" data-speak="${esc(item.english)}" class="flex h-8 w-8 items-center justify-center rounded-full bg-hotel-surface text-hotel-gold"><i data-lucide="volume-2" class="h-3.5 w-3.5"></i></button>
-                      <button type="button" data-test-reveal="${esc(item.id)}" class="rounded-lg border border-hotel-line px-2 py-1 text-[11px] text-hotel-muted">${shown ? '숨김' : '정답'}</button>
-                    </div>
-                  </div>
-                  ${shown ? `<div class="mt-2 rounded-xl bg-hotel-gold-soft/60 px-3 py-2 text-xs font-semibold text-hotel-navy">정답: ${esc(aText)}</div>` : ''}
-                  ${oxBtns(item)}
-                </div>`;
-            })
-            .join('')}
-        </section>
+          <button type="button" data-start-test="${weekObj.weekNum}"
+            class="flex w-full items-center justify-center gap-2 rounded-2xl py-3.5 text-sm font-semibold transition active:scale-[0.99] ${
+              stats.allDaysDone
+                ? 'bg-hotel-navy text-white shadow-soft'
+                : 'border border-hotel-navy/25 bg-white text-hotel-navy'
+            }">
+            <i data-lucide="clipboard-check" class="h-4 w-4 text-hotel-gold"></i>
+            ${stats.testRecord ? `주간 테스트 다시 보기 (최근 ${stats.testRecord.scorePercent}%)` : '주간 테스트 보러가기 (단어12·예문3·슬랭1~2)'}
+          </button>
 
-        <section class="space-y-2.5">
-          <h2 class="text-sm font-bold text-hotel-navy">Part 2. 핵심 예문 빈칸 뚫기 (${sents.length}문항)</h2>
-          ${sents
-            .map((item, idx) => {
-              const shown = state.testRevealAll || state.testRevealedMap[item.id];
-              return `
-                <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                  <div class="flex items-center justify-between">
-                    <span class="text-[10px] font-bold text-hotel-gold">S${idx + 1} · Day ${item.day}</span>
-                    <button type="button" data-test-reveal="${esc(item.id)}" class="rounded-lg border border-hotel-line px-2 py-1 text-[11px] text-hotel-muted">${shown ? '숨김' : '원문 보기'}</button>
-                  </div>
-                  <p class="mt-1.5 text-sm font-semibold text-hotel-navy">${esc(item.blankEnglish || item.english)}</p>
-                  <p class="mt-1 text-xs text-hotel-muted">${esc(item.korean)}</p>
-                  ${shown ? `<div class="mt-2.5 rounded-xl bg-hotel-gold-soft/65 p-3 text-xs"><p class="font-semibold text-hotel-navy">${esc(item.english)}</p><p class="mt-1 text-[11px] font-medium text-hotel-gold">${esc(item.meta)}</p></div>` : ''}
-                  ${oxBtns(item)}
-                </div>`;
-            })
-            .join('')}
-        </section>
-
-        <section class="space-y-2.5">
-          <h2 class="text-sm font-bold text-hotel-navy">Part 3. 원어민 슬랭 상황 테스트 (${slangs.length}문항)</h2>
-          ${slangs
-            .map((item, idx) => {
-              const shown = state.testRevealAll || state.testRevealedMap[item.id];
-              return `
-                <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                  <div class="flex items-center justify-between">
-                    <span class="rounded-md bg-hotel-rose-soft px-2 py-0.5 text-[10px] font-semibold text-hotel-rose">SL${idx + 1} · ${esc(item.safetyTag || item.meta)}</span>
-                    <button type="button" data-test-reveal="${esc(item.id)}" class="rounded-lg border border-hotel-line px-2 py-1 text-[11px] text-hotel-muted">${shown ? '숨김' : '정답'}</button>
-                  </div>
-                  <p class="mt-2 text-sm font-semibold text-hotel-navy">${esc(item.korean)}</p>
-                  ${shown ? `<div class="mt-2.5 flex items-center justify-between rounded-xl bg-hotel-rose-soft/60 p-3 text-xs"><span class="font-bold text-hotel-navy">${esc(item.english)}</span><button type="button" data-speak="${esc(item.english)}" class="text-hotel-rose"><i data-lucide="volume-2" class="h-4 w-4"></i></button></div>` : ''}
-                  ${oxBtns(item)}
-                </div>`;
-            })
-            .join('')}
-        </section>
-
-        ${state.testNotice ? `<div class="rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft px-4 py-3 text-xs font-medium text-hotel-navy">${esc(state.testNotice)}</div>` : ''}
-        <button type="button" data-action="save-weekly-test" class="flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-4 text-sm font-semibold text-white shadow-card">
-          <i data-lucide="save" class="h-4 w-4 text-hotel-gold"></i>
-          ${state.testWeek} 테스트 완료 및 저장 (오답 월요일 전송)
-        </button>
-      </div>`;
-  }
-
-  function renderReview(currentDay, schedule, items) {
-    const rec = state.bundle.weeklyTests[state.reviewWeek];
-    const itemMap = {};
-    items.forEach((i) => (itemMap[i.id] = i));
-    const wrong = rec ? (rec.answers || []).filter((a) => a.result === 'X') : [];
-    const lines = getMondayOutputsForWeek(state.reviewWeek);
-    const reviewList = items.filter((i) => i.status === 'review');
-    const missedDays = schedule.filter((d) => d.day < currentDay && d.role === 'study' && d.status !== 'completed');
-
-    return `
-      <div class="space-y-5 pb-4">
-        <header class="rounded-3xl border border-hotel-line bg-white p-5 shadow-card">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-[11px] font-semibold uppercase tracking-[0.12em] text-hotel-gold">Monday Review &amp; Output</p>
-              <h1 class="mt-0.5 text-base font-bold text-hotel-navy">월요일 오답 · 3줄 영작</h1>
-            </div>
-            <select id="review-week-select" class="rounded-xl border border-hotel-line bg-hotel-surface px-3 py-1.5 text-xs font-bold text-hotel-navy">
-              ${['W01', 'W02', 'W03', 'W04'].map((w) => `<option value="${w}" ${state.reviewWeek === w ? 'selected' : ''}>${w} 주차</option>`).join('')}
-            </select>
-          </div>
           ${
-            missedDays.length
-              ? `<div class="mt-3.5 flex items-center justify-between rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft/70 p-3">
-                  <span class="text-xs font-semibold text-hotel-navy">밀린 Day ${missedDays[0].day} 보충하기 (${missedDays.length}일)</span>
-                  <button type="button" data-nav="study" data-day="${missedDays[0].day}" class="rounded-lg bg-hotel-navy px-2.5 py-1 text-[11px] font-semibold text-white">바로 보충</button>
-                </div>`
+            stats.testRecord
+              ? `<button type="button" data-open-review="${weekObj.weekNum}"
+                  class="flex w-full items-center justify-center gap-2 rounded-2xl border border-status-done-border bg-status-done-bg py-3 text-xs font-bold text-status-done-text active:scale-[0.99]">
+                  <i data-lucide="pen-tool" class="h-4 w-4"></i>
+                  오답노트 · 3줄 영작 작성하기 ${wrongCount > 0 ? `(오답 ${wrongCount}개)` : '(만점!)'}
+                </button>`
               : ''
           }
+        </section>
+      </div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Weekly Test View (Card Quiz: 12 Words + 3 Sentences + 1~2 Slangs)
+  // ---------------------------------------------------------------------------
+  function renderTestView() {
+    const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+    const total = state.testQueue.length;
+
+    if (state.testFinished) {
+      const rec = state.bundle.weeklyTests[wkCode];
+      const ok = rec ? rec.answers.filter((a) => a.result === 'O').length : 0;
+      const ng = rec ? rec.answers.filter((a) => a.result === 'X').length : 0;
+      const score = rec ? rec.scorePercent : 0;
+      const grade = score >= 90 ? '최우수' : score >= 75 ? '양호' : '복습 필요';
+
+      return `
+        <div class="space-y-5 pb-10">
+          <header class="flex items-center justify-between pt-1">
+            <button type="button" data-open-week="${state.activeWeekNum}" class="inline-flex items-center gap-1 text-xs font-semibold text-hotel-navy">
+              <i data-lucide="chevron-left" class="h-4 w-4"></i> ${state.activeWeekNum}주차
+            </button>
+            <span class="font-serif-brand text-lg font-bold text-hotel-navy">테스트 결과</span>
+            <span class="w-12"></span>
+          </header>
+
+          <section class="rounded-3xl border border-status-done-border bg-status-done-bg/60 p-6 text-center shadow-card">
+            <p class="text-xs font-bold text-status-done-text">${state.activeWeekNum}주차 주간 테스트 완료</p>
+            <p class="mt-2 font-serif-brand text-5xl font-bold text-hotel-navy">${score}<span class="text-xl text-hotel-gold">%</span></p>
+            <p class="mt-1 text-sm font-semibold text-hotel-navy">등급: ${grade}</p>
+            <div class="mt-4 grid grid-cols-2 gap-2.5">
+              <div class="rounded-2xl bg-white p-3">
+                <p class="text-[11px] text-status-done-text">정답 (O)</p>
+                <p class="font-serif-brand text-2xl font-bold text-status-done-text">${ok}</p>
+              </div>
+              <div class="rounded-2xl bg-white p-3">
+                <p class="text-[11px] text-status-todo-text">오답 (X)</p>
+                <p class="font-serif-brand text-2xl font-bold text-status-todo-text">${ng}</p>
+              </div>
+            </div>
+          </section>
+
+          <div class="space-y-2.5">
+            <button type="button" data-open-review="${state.activeWeekNum}"
+              class="flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-4 text-sm font-semibold text-white shadow-card">
+              <i data-lucide="pen-tool" class="h-4 w-4 text-hotel-gold"></i>
+              오답노트 · 3줄 영작 작성하러 가기
+            </button>
+            <button type="button" data-action="go-home"
+              class="w-full rounded-2xl border border-hotel-line bg-white py-3.5 text-xs font-semibold text-hotel-navy">
+              홈으로 돌아가기
+            </button>
+          </div>
+        </div>`;
+    }
+
+    const q = state.testQueue[state.testIndex];
+    if (!q) return '';
+    const pct = Math.round(((state.testIndex + 1) / Math.max(1, total)) * 100);
+    const typeLabel = q.type === 'word' ? 'Part 1 · 단어' : q.type === 'sentence' ? 'Part 2 · 예문 빈칸' : 'Part 3 · 슬랭';
+
+    let promptHtml = '';
+    let answerHtml = '';
+    if (q.type === 'word') {
+      const prompt = state.testDirection === 'en_to_ko' ? q.english : q.korean;
+      const ans = state.testDirection === 'en_to_ko' ? q.korean : q.english;
+      promptHtml = `<p class="text-2xl font-bold text-hotel-navy">${esc(prompt)}</p>`;
+      answerHtml = `<p class="text-base font-bold text-hotel-navy">${esc(ans)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(q.tip)}</p>`;
+    } else if (q.type === 'sentence') {
+      promptHtml = `<p class="text-base font-bold leading-relaxed text-hotel-navy">${esc(q.blankEnglish || q.english)}</p><p class="mt-2 text-xs text-hotel-muted">${esc(q.korean)}</p>`;
+      answerHtml = `<p class="text-sm font-bold text-hotel-navy">${esc(q.english)}</p><p class="mt-1 text-[11px] font-medium text-hotel-gold">${esc(q.meta)}</p>`;
+    } else {
+      promptHtml = `<span class="inline-block rounded-md bg-hotel-rose-soft px-2 py-0.5 text-[11px] font-bold text-hotel-rose">${esc(q.safetyTag || q.meta)}</span><p class="mt-2.5 text-lg font-bold text-hotel-navy">${esc(q.korean)}</p>`;
+      answerHtml = `<p class="text-base font-bold text-hotel-navy">${esc(q.english)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(q.tip)}</p>`;
+    }
+
+    return `
+      <div class="space-y-5 pb-10">
+        <header class="flex items-center justify-between pt-1">
+          <button type="button" data-open-week="${state.activeWeekNum}" class="inline-flex items-center gap-1 text-xs font-semibold text-hotel-navy">
+            <i data-lucide="chevron-left" class="h-4 w-4"></i> 나가기
+          </button>
+          <span class="text-xs font-bold text-hotel-navy">${state.activeWeekNum}주차 테스트 (${state.testIndex + 1} / ${total})</span>
+          <button type="button" data-action="test-toggle-dir" class="rounded-lg border border-hotel-line bg-white px-2 py-1 text-[11px] font-semibold text-hotel-navy">
+            ${state.testDirection === 'en_to_ko' ? '영→한' : '한→영'}
+          </button>
         </header>
 
-        <section class="space-y-3">
+        <div class="h-1.5 w-full overflow-hidden rounded-full bg-hotel-surface">
+          <div class="h-full rounded-full bg-hotel-gold transition-all" style="width:${pct}%"></div>
+        </div>
+
+        <div class="flex min-h-[300px] flex-col justify-between rounded-3xl border border-hotel-line bg-white p-6 shadow-card">
           <div class="flex items-center justify-between">
-            <h2 class="text-sm font-bold text-hotel-navy">① 일요일 오답 2차 재시험 (${wrong.length}개)</h2>
-            <button type="button" data-action="review-toggle-en" class="rounded-full border border-hotel-line bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">${state.reviewHideEn ? '영어 가림' : '정답 공개'}</button>
+            <span class="rounded-full bg-hotel-navy-soft px-3 py-1 text-[11px] font-bold text-hotel-navy">${typeLabel}</span>
+            <button type="button" data-speak="${esc(q.english)}" class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-3 py-1 text-xs font-semibold text-hotel-navy">
+              <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 발음
+            </button>
+          </div>
+
+          <div class="my-6 text-center">
+            ${promptHtml}
+            ${
+              state.testRevealed
+                ? `<div class="mt-5 rounded-2xl bg-hotel-surface p-4 text-left">${answerHtml}</div>`
+                : `<button type="button" data-action="test-reveal-one" class="mt-6 rounded-full border border-hotel-gold/50 bg-hotel-gold-soft px-4 py-2 text-xs font-semibold text-hotel-navy">정답 확인하기</button>`
+            }
+          </div>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" data-test-answer="O"
+              class="rounded-2xl border border-status-done-border bg-status-done-bg py-3.5 text-sm font-bold text-status-done-text active:scale-95">
+              맞았어요 (O)
+            </button>
+            <button type="button" data-test-answer="X"
+              class="rounded-2xl border border-status-todo-border bg-status-todo-bg py-3.5 text-sm font-bold text-status-todo-text active:scale-95">
+              틀렸어요 (X)
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Wrong Answer Note & 3-Line Output View
+  // ---------------------------------------------------------------------------
+  function renderReviewView(allItems) {
+    const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+    const rec = state.bundle.weeklyTests[wkCode];
+    const wrong = rec ? (rec.answers || []).filter((a) => a.result === 'X') : [];
+    const lines = getMondayOutputsForWeek(wkCode);
+    const reviewQueue = allItems.filter((i) => i.status === 'review');
+
+    return `
+      <div class="space-y-5 pb-10">
+        <header class="flex items-center justify-between pt-1">
+          <button type="button" data-open-week="${state.activeWeekNum}" class="inline-flex items-center gap-1 text-xs font-semibold text-hotel-navy">
+            <i data-lucide="chevron-left" class="h-4 w-4"></i> ${state.activeWeekNum}주차
+          </button>
+          <span class="font-serif-brand text-lg font-bold text-hotel-navy">${state.activeWeekNum}주차 오답노트</span>
+          <button type="button" data-action="go-home" class="text-xs font-semibold text-hotel-gold">홈</button>
+        </header>
+
+        <!-- ① 테스트 오답 2차 재시험 -->
+        <section class="space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-bold text-hotel-navy">① 테스트 오답 재확인 (${wrong.length}개)</h2>
+            <button type="button" data-action="review-toggle-en" class="rounded-full border border-hotel-line bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">
+              ${state.reviewHideEn ? '영어 가림' : '정답 공개'}
+            </button>
           </div>
           ${
             wrong.length === 0
-              ? `<div class="rounded-2xl border border-dashed border-hotel-line bg-white p-5 text-center text-xs text-hotel-muted">${state.reviewWeek} 일요일 테스트에서 X로 체크된 오답이 없습니다.</div>`
+              ? `<div class="rounded-2xl border border-status-done-border bg-status-done-bg/60 p-4 text-center text-xs font-semibold text-status-done-text">오답이 없습니다! 완벽하게 통과했어요.</div>`
               : wrong
-                  .map((a) => {
-                    const it = itemMap[a.itemId];
-                    if (!it) return '';
-                    return `
-                      <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                        <div class="flex items-start justify-between gap-2">
-                          <div>
-                            <p class="text-sm font-semibold text-hotel-navy">${esc(it.korean)}</p>
-                            ${!state.reviewHideEn ? `<p class="mt-1 text-sm font-bold text-hotel-gold">${esc(it.english)}</p>` : ''}
-                          </div>
-                          <button type="button" data-speak="${esc(it.english)}" class="rounded-full bg-hotel-surface p-2 text-hotel-gold"><i data-lucide="volume-2" class="h-3.5 w-3.5"></i></button>
-                        </div>
-                        <div class="mt-3 grid grid-cols-2 gap-2">
-                          <button type="button" data-retry-res="${esc(a.itemId)}" data-val="resolved" class="rounded-xl border py-2 text-xs font-semibold ${a.mondayRetryResult === 'resolved' ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white text-hotel-muted'}">해결 (완료)</button>
-                          <button type="button" data-retry-res="${esc(a.itemId)}" data-val="re_review" class="rounded-xl border py-2 text-xs font-semibold ${a.mondayRetryResult === 're_review' ? 'border-hotel-rose bg-hotel-rose text-white' : 'border-hotel-line bg-white text-hotel-muted'}">재복습 (재암기 연동)</button>
-                        </div>
-                      </div>`;
-                  })
+                  .map(
+                    (a) => `
+                  <div class="flex items-center justify-between gap-2 rounded-2xl border border-hotel-line bg-white p-3.5 shadow-soft">
+                    <div class="min-w-0 flex-1">
+                      <p class="text-xs font-semibold text-hotel-navy">${esc(a.korean || '')}</p>
+                      ${!state.reviewHideEn ? `<p class="mt-0.5 text-sm font-bold text-hotel-gold">${esc(a.english || '')}</p>` : ''}
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-speak="${esc(a.english || '')}" class="rounded-full bg-hotel-surface p-2 text-hotel-gold"><i data-lucide="volume-2" class="h-3.5 w-3.5"></i></button>
+                      <button type="button" data-retry-resolve="${esc(a.itemId)}" class="rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${a.mondayRetryResult === 'resolved' ? 'border-status-done-text bg-status-done-text text-white' : 'border-status-done-border bg-status-done-bg text-status-done-text'}">해결</button>
+                    </div>
+                  </div>`
+                  )
                   .join('')
           }
         </section>
 
+        <!-- ② 내 문장 3줄 영작 노트 -->
         <section class="space-y-3">
           <div class="flex items-center justify-between">
             <h2 class="text-sm font-bold text-hotel-navy">② 내 문장 3줄 영작 노트</h2>
@@ -1255,224 +1650,185 @@
           ${
             wrong.length
               ? `<div class="rounded-2xl border border-hotel-line bg-hotel-surface p-3">
-                  <p class="mb-2 text-[11px] text-hotel-muted">오답 칩을 탭하면 Line 0${state.reviewActiveLine} 활용 단어에 추가됩니다:</p>
+                  <p class="mb-2 text-[11px] text-hotel-muted">오답 단어 탭 시 Line 0${state.reviewActiveLine} 활용 단어에 추가:</p>
                   <div class="flex flex-wrap gap-1.5">
-                    ${wrong.slice(0, 10).map((a) => (itemMap[a.itemId] ? `<button type="button" data-chip-word="${esc(itemMap[a.itemId].english)}" class="rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">+ ${esc(itemMap[a.itemId].english)}</button>` : '')).join('')}
+                    ${wrong.map((a) => `<button type="button" data-chip-word="${esc(a.english || '')}" class="rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">+ ${esc(a.english || '')}</button>`).join('')}
                   </div>
                 </div>`
               : ''
           }
-          <div class="space-y-3">
-            ${lines
-              .map(
-                (line) => `
-              <div class="rounded-2xl border ${state.reviewActiveLine === line.lineNo ? 'border-hotel-gold' : 'border-hotel-line'} bg-white p-4 shadow-soft">
-                <div class="mb-2.5 flex items-center justify-between">
-                  <span class="font-serif-brand text-sm font-bold text-hotel-navy">Line 0${line.lineNo}</span>
-                  <button type="button" data-line-done="${line.lineNo}" class="rounded-full px-2.5 py-1 text-[11px] font-semibold ${line.completed ? 'bg-hotel-navy text-white' : 'bg-hotel-surface text-hotel-muted'}">${line.completed ? '완료됨' : '완료 체크'}</button>
-                </div>
-                <div class="space-y-2">
-                  <input data-line-field="usedWords" data-line-no="${line.lineNo}" type="text" placeholder="활용한 오답/핵심 단어" value="${esc(line.usedWords)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
-                  <textarea data-line-field="englishSentence" data-line-no="${line.lineNo}" rows="2" placeholder="내가 쓴 바 · 세일즈 영어 문장" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs font-medium text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white">${esc(line.englishSentence)}</textarea>
-                  <input data-line-field="koreanMeaning" data-line-no="${line.lineNo}" type="text" placeholder="한글 의미 · 사용 상황" value="${esc(line.koreanMeaning)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
-                </div>
-              </div>`
-              )
-              .join('')}
-          </div>
+          ${lines
+            .map(
+              (line) => `
+            <div class="rounded-2xl border ${state.reviewActiveLine === line.lineNo ? 'border-hotel-gold' : 'border-hotel-line'} bg-white p-4 shadow-soft">
+              <div class="mb-2 flex items-center justify-between">
+                <span class="font-serif-brand text-sm font-bold text-hotel-navy">Line 0${line.lineNo}</span>
+                <button type="button" data-line-done="${line.lineNo}" class="rounded-full px-2.5 py-1 text-[11px] font-bold ${line.completed ? 'bg-status-done-text text-white' : 'bg-hotel-surface text-hotel-muted'}">${line.completed ? '완료됨' : '완료 체크'}</button>
+              </div>
+              <div class="space-y-2">
+                <input data-line-field="usedWords" data-line-no="${line.lineNo}" type="text" placeholder="활용한 단어" value="${esc(line.usedWords)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
+                <textarea data-line-field="englishSentence" data-line-no="${line.lineNo}" rows="2" placeholder="내가 쓴 실전 영어 문장" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs font-medium text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white">${esc(line.englishSentence)}</textarea>
+                <input data-line-field="koreanMeaning" data-line-no="${line.lineNo}" type="text" placeholder="한글 의미 · 상황" value="${esc(line.koreanMeaning)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
+              </div>
+            </div>`
+            )
+            .join('')}
         </section>
 
-        <section class="space-y-2.5">
-          <h2 class="text-sm font-bold text-hotel-navy">③ 장기 복습 (재암기 ${reviewList.length}개)</h2>
-          ${
-            reviewList.length === 0
-              ? `<div class="rounded-2xl border border-dashed border-hotel-line bg-white p-5 text-center text-xs text-hotel-muted">재암기 대기 항목이 없습니다.</div>`
-              : reviewList
+        <!-- ③ 누적 재암기 리스트 -->
+        ${
+          reviewQueue.length > 0
+            ? `<section class="space-y-2">
+                <h2 class="text-sm font-bold text-hotel-navy">③ 누적 재암기 (${reviewQueue.length}개)</h2>
+                ${reviewQueue
                   .map(
-                    (it) => `<div class="flex items-center justify-between gap-3 rounded-2xl border border-hotel-rose/25 bg-white p-4 shadow-soft">
+                    (it) => `<div class="flex items-center justify-between gap-2 rounded-2xl border border-status-todo-border bg-status-todo-bg/40 p-3.5">
                       <div class="min-w-0 flex-1">
-                        <span class="text-[10px] font-bold text-hotel-rose">${it.week} · Day ${it.day}</span>
-                        <p class="mt-0.5 text-sm font-semibold text-hotel-navy">${esc(it.english)}</p>
+                        <p class="text-sm font-semibold text-hotel-navy">${esc(it.english)}</p>
                         <p class="text-xs text-hotel-muted">${esc(it.korean)}</p>
                       </div>
-                      <button type="button" data-set-status="${esc(it.id)}" data-val="mastered" class="shrink-0 rounded-xl bg-hotel-navy px-3 py-2 text-xs font-semibold text-white">완료 졸업</button>
+                      <button type="button" data-set-status="${esc(it.id)}" data-val="mastered" class="shrink-0 rounded-xl bg-status-done-text px-3 py-1.5 text-[11px] font-bold text-white">완료</button>
                     </div>`
                   )
-                  .join('')
-          }
-        </section>
+                  .join('')}
+              </section>`
+            : ''
+        }
       </div>`;
   }
 
-  function renderSlang(items) {
-    const all = items.filter((i) => i.type === 'slang');
-    if (state.slangPicked.length === 0 && all.length > 0) {
-      state.slangPicked = [all[0]];
-    }
-    const q = state.slangSearch.trim().toLowerCase();
-    const bank = all.filter((s) => {
-      if (state.slangFilter !== '전체' && s.safetyTag !== state.slangFilter) return false;
-      if (q) return s.english.toLowerCase().includes(q) || s.korean.toLowerCase().includes(q) || s.tip.toLowerCase().includes(q);
-      return true;
-    });
-    const tagCls = (t) =>
-      t === '[손님/비즈니스 OK]'
-        ? 'bg-hotel-navy-soft text-hotel-navy'
-        : t === '[친한 단골·스몰톡]'
-          ? 'bg-hotel-gold-soft text-hotel-gold'
-          : 'bg-hotel-rose-soft text-hotel-rose';
-
-    return `
-      <div class="space-y-5 pb-4">
-        <section class="rounded-3xl border border-hotel-gold/40 bg-white p-5 shadow-card">
-          <div class="flex items-center justify-between">
-            <div>
-              <p class="text-[11px] font-semibold uppercase tracking-[0.12em] text-hotel-gold">Slang Roulette</p>
-              <h1 class="mt-0.5 text-base font-bold text-hotel-navy">오늘의 슬랭 룰렛</h1>
-            </div>
-            <i data-lucide="sparkles" class="h-5 w-5 text-hotel-gold"></i>
-          </div>
-          ${state.slangModeLabel ? `<p class="mt-2 inline-block rounded-full bg-hotel-gold-soft px-3 py-1 text-[11px] font-semibold text-hotel-navy">${esc(state.slangModeLabel)}</p>` : ''}
-          <div class="mt-4 space-y-3">
-            ${state.slangPicked
-              .map(
-                (s, idx) => `
-              <div class="rounded-2xl border border-hotel-line bg-hotel-surface p-4">
-                <div class="flex items-center justify-between gap-2">
-                  <span class="rounded-md px-2 py-0.5 text-[10px] font-bold ${tagCls(s.safetyTag)}">#${idx + 1} ${esc(s.safetyTag || s.meta)}</span>
-                  <button type="button" data-speak="${esc(s.english)}" class="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy shadow-sm">
-                    <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
-                  </button>
-                </div>
-                <p class="mt-2 text-base font-bold text-hotel-navy">${esc(s.english)}</p>
-                <p class="mt-0.5 text-xs font-medium text-hotel-ink">${esc(s.korean)}</p>
-                <p class="mt-2 text-[11px] text-hotel-muted">${esc(s.tip)}</p>
-              </div>`
-              )
-              .join('')}
-          </div>
-          <button type="button" data-action="spin-slang" class="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white shadow-soft">
-            <i data-lucide="dices" class="h-4 w-4 text-hotel-gold"></i> 오늘의 슬랭 뽑기
-          </button>
-        </section>
-
-        <section class="space-y-3">
-          <h2 class="text-sm font-bold text-hotel-navy">전체 슬랭 뱅크 (${bank.length})</h2>
-          <div class="relative">
-            <i data-lucide="search" class="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-hotel-muted"></i>
-            <input id="slang-search" type="text" value="${esc(state.slangSearch)}" placeholder="슬랭 표현·뜻 검색..."
-              class="w-full rounded-2xl border border-hotel-line bg-white py-2.5 pl-9 pr-3 text-xs outline-none focus:border-hotel-gold" />
-          </div>
-          <div class="no-scrollbar flex gap-1.5 overflow-x-auto">
-            ${['전체', '[손님/비즈니스 OK]', '[친한 단골·스몰톡]', '[친구·동료 전용]']
-              .map((t) => `<button type="button" data-slang-filter="${esc(t)}" class="shrink-0 rounded-full px-3 py-1.5 text-[11px] font-semibold ${state.slangFilter === t ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-white text-hotel-muted'}">${esc(t)}</button>`)
-              .join('')}
-          </div>
-          <div class="space-y-2.5">
-            ${bank
-              .map(
-                (s) => `
-              <div class="rounded-2xl border border-hotel-line bg-white p-4 shadow-soft">
-                <div class="flex items-start justify-between gap-2">
-                  <div>
-                    <span class="inline-block rounded-md px-2 py-0.5 text-[10px] font-bold ${tagCls(s.safetyTag)}">${esc(s.safetyTag || s.meta)}</span>
-                    <p class="mt-1.5 text-[15px] font-bold text-hotel-navy">${esc(s.english)}</p>
-                    <p class="mt-0.5 text-xs text-hotel-ink">${esc(s.korean)}</p>
-                  </div>
-                  <button type="button" data-speak="${esc(s.english)}" class="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-hotel-surface text-hotel-gold"><i data-lucide="volume-2" class="h-4 w-4"></i></button>
-                </div>
-                <p class="mt-2 border-t border-hotel-line/60 pt-2 text-[11px] text-hotel-muted">${esc(s.tip)}</p>
-              </div>`
-              )
-              .join('')}
-          </div>
-        </section>
-      </div>`;
-  }
-
-  function renderModals(schedule, currentDay) {
+  // ---------------------------------------------------------------------------
+  // Modals: Theme Modal, Settings Modal, Slang Roulette Modal
+  // ---------------------------------------------------------------------------
+  function renderModals(profile) {
     let html = '';
 
-    // 1. Settings Modal
-    if (state.showSettings && state.stDraft) {
+    // 1. Theme Quick Modal (전역 기본 테마 / 주차별 커스텀 테마 공용)
+    if (state.showThemeModal) {
+      const isWeekScope = state.themeModalScope === 'week';
+      const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+      const activeList = isWeekScope
+        ? getEffectiveThemesForWeek(wkCode, profile)
+        : profile.selectedThemes || THEMES;
+      const hasOverride = isWeekScope && isWeekThemeOverridden(wkCode);
+      const availableThemes = getAllAvailableThemes(profile);
+
+      html += `
+        <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
+          <div class="flex max-h-[88dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white p-5 shadow-floating safe-bottom">
+            <div class="mb-4 flex items-center justify-between">
+              <div>
+                <h2 class="text-base font-bold text-hotel-navy">${isWeekScope ? `${state.activeWeekNum}주차 테마 설정` : '기본 학습 테마 (전체 기간 유지)'}</h2>
+                <p class="text-[11px] text-hotel-muted">${isWeekScope ? '이 주차에만 적용할 테마를 1개 이상 선택하세요' : '시작일부터 마감일까지 기본 적용되는 테마입니다'}</p>
+              </div>
+              <button type="button" data-action="close-theme" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
+            </div>
+            <div class="flex-1 space-y-2 overflow-y-auto pr-0.5">
+              ${availableThemes.map((t) => {
+                const active = activeList.includes(t);
+                const isCustom = !THEMES.includes(t);
+                return `<div class="flex items-center gap-1.5">
+                  <button type="button" data-quick-theme="${esc(t)}"
+                    class="flex min-w-0 flex-1 items-center justify-between rounded-2xl border px-4 py-3 text-left ${active ? 'border-hotel-gold bg-hotel-gold-soft/70 text-hotel-navy' : 'border-hotel-line bg-white text-hotel-muted'}">
+                    <span class="flex min-w-0 items-center gap-1.5 pr-2 text-[13px] font-medium">
+                      ${isCustom ? '<span class="shrink-0 rounded-md bg-hotel-navy-soft px-1.5 py-0.5 text-[10px] font-bold text-hotel-navy">맞춤</span>' : ''}
+                      <span class="truncate">${esc(t)}</span>
+                    </span>
+                    <span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${active ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white'}">${active ? '<i data-lucide="check" class="h-3 w-3"></i>' : ''}</span>
+                  </button>
+                  ${isCustom ? `<button type="button" data-remove-custom-theme="${esc(t)}" title="테마 삭제" class="flex h-11 w-10 shrink-0 items-center justify-center rounded-2xl border border-status-todo-border bg-status-todo-bg text-status-todo-text active:scale-95"><i data-lucide="x" class="h-4 w-4"></i></button>` : ''}
+                </div>`;
+              }).join('')}
+            </div>
+            <form id="custom-theme-form" class="mt-3 flex items-center gap-2">
+              <input id="custom-theme-input" type="text" maxlength="40" placeholder="새 테마 직접 추가 (예: 와인 · 소믈리에)"
+                class="min-w-0 flex-1 rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
+              <button type="submit" class="shrink-0 rounded-2xl border border-hotel-gold/50 bg-hotel-gold-soft px-3.5 py-2.5 text-xs font-bold text-hotel-navy active:scale-95">추가</button>
+            </form>
+            <div class="mt-4 space-y-2">
+              ${hasOverride ? `<button type="button" data-action="reset-week-theme" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface py-3 text-xs font-semibold text-hotel-navy">기본 테마로 되돌리기</button>` : ''}
+              <button type="button" data-action="close-theme" class="w-full rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white">적용 완료</button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // 2. Settings Modal ([설정] 버튼)
+    if (state.showSettingsModal && state.stDraft) {
       const d = state.stDraft;
       const expText = d.sessionExpiresAt
         ? new Date(d.sessionExpiresAt).toLocaleDateString('ko-KR')
         : '30일 자동 연장';
       html += `
         <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
-          <div class="flex max-h-[92dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white shadow-floating">
+          <div class="flex max-h-[90dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white shadow-floating">
             <div class="flex items-center justify-between border-b border-hotel-line px-5 py-4">
               <div>
                 <h2 class="text-base font-bold text-hotel-navy">설정 및 정보 수정</h2>
-                <p class="text-[11px] text-hotel-muted">변경한 설정은 DB에 즉시 저장됩니다</p>
+                <p class="text-[11px] text-hotel-muted">목표 기간, 일일 학습량, 계정 관리</p>
               </div>
               <button type="button" data-action="close-settings" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
             </div>
-            <form id="settings-form" class="flex-1 space-y-6 overflow-y-auto px-5 py-5 safe-bottom">
+
+            <form id="settings-form" data-scroll-box="settings" class="flex-1 space-y-5 overflow-y-auto px-5 py-5 safe-bottom">
+              <!-- 데이터 연결 상태 (CLOUD / LOCAL) -->
               <section class="flex items-center justify-between rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3">
                 <div>
                   <p class="text-[11px] font-semibold uppercase tracking-wider text-hotel-muted">데이터 연결 상태</p>
-                  <p class="mt-0.5 text-xs text-hotel-navy">${state.dbStatus === 'cloud' ? 'Supabase 클라우드 DB 연결됨' : state.dbStatus === 'checking' ? '연결 상태 확인 중...' : '브라우저 로컬 저장 (DB 미연결)'}</p>
+                  <p class="mt-0.5 text-xs text-hotel-navy">${state.dbStatus === 'cloud' ? 'Supabase 클라우드 DB 연결됨' : state.dbStatus === 'checking' ? '연결 확인 중...' : '브라우저 로컬 저장 (DB 미연결)'}</p>
                 </div>
-                <span class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wide ${state.dbStatus === 'cloud' ? 'bg-hotel-navy text-white' : 'border border-hotel-rose/30 bg-hotel-rose-soft text-hotel-rose'}">
-                  <span class="h-2 w-2 rounded-full ${state.dbStatus === 'cloud' ? 'bg-hotel-gold' : 'bg-hotel-rose'}"></span>
+                <span class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold uppercase tracking-wide ${state.dbStatus === 'cloud' ? 'bg-status-done-bg text-status-done-text border border-status-done-border' : 'bg-status-todo-bg text-status-todo-text border border-status-todo-border'}">
+                  <span class="h-2 w-2 rounded-full ${state.dbStatus === 'cloud' ? 'bg-status-done-text' : 'bg-status-todo-text'}"></span>
                   ${state.dbStatus === 'cloud' ? 'cloud' : 'local'}
                 </span>
               </section>
+
+              <!-- 목표 시작일 ~ 마감일 -->
               <section>
-                <h3 class="mb-2.5 text-xs font-bold uppercase tracking-wider text-hotel-navy">테마 설정</h3>
-                <div class="space-y-2">
-                  ${THEMES.map((t) => {
-                    const active = d.selectedThemes.includes(t);
-                    return `<button type="button" data-st-theme="${esc(t)}" class="flex w-full items-center justify-between rounded-2xl border px-3.5 py-3 text-left ${active ? 'border-hotel-gold bg-hotel-gold-soft/65 text-hotel-navy' : 'border-hotel-line bg-white text-hotel-muted'}"><span class="text-[13px] font-medium pr-2">${esc(t)}</span><span class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full border ${active ? 'border-hotel-navy bg-hotel-navy text-white' : 'border-hotel-line bg-white'}">${active ? '<i data-lucide="check" class="h-3 w-3"></i>' : ''}</span></button>`;
-                  }).join('')}
-                </div>
-              </section>
-              <section>
-                <label class="mb-2 block text-xs font-bold uppercase tracking-wider text-hotel-navy">목표일 설정</label>
-                <input id="st-date" type="date" value="${esc(d.targetDate)}" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3 text-sm font-medium text-hotel-navy" />
-              </section>
-              <section>
-                <div class="mb-2.5 flex items-center justify-between">
-                  <h3 class="text-xs font-bold uppercase tracking-wider text-hotel-navy">주기별 목표 단어 · 문장</h3>
-                  <div class="inline-flex rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
-                    ${[
-                      { v: 'daily', l: '일' },
-                      { v: 'weekly', l: '주' },
-                      { v: 'monthly', l: '월' },
-                    ]
-                      .map((p) => `<button type="button" data-st-period="${p.v}" class="rounded-lg px-3 py-1 text-xs font-semibold ${d.goalPeriod === p.v ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">${p.l}</button>`)
-                      .join('')}
+                <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-hotel-navy">목표 기간</h3>
+                <div class="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label class="mb-1 block text-[11px] text-hotel-muted">시작일</label>
+                    <input id="st-start" type="date" value="${esc(d.targetDate)}" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3 py-2.5 text-xs font-semibold text-hotel-navy" />
+                  </div>
+                  <div>
+                    <label class="mb-1 block text-[11px] text-hotel-muted">마감일</label>
+                    <input id="st-end" type="date" value="${esc(d.endDate)}" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3 py-2.5 text-xs font-semibold text-hotel-navy" />
                   </div>
                 </div>
+              </section>
+
+              <!-- 일일 목표 단어 / 문장 개수 -->
+              <section>
+                <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-hotel-navy">하루 목표 학습량</h3>
                 <div class="grid grid-cols-2 gap-3">
                   <div class="rounded-2xl border border-hotel-line p-3">
-                    <p class="text-[11px] text-hotel-muted">목표 단어</p>
+                    <p class="text-[11px] text-hotel-muted">일일 단어</p>
                     <div class="mt-2 flex items-center justify-between">
-                      <button type="button" data-st-step="w-dec" class="flex h-7 w-7 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
-                      <span class="font-serif-brand text-lg font-bold text-hotel-navy">${d.goalWordCount}</span>
-                      <button type="button" data-st-step="w-inc" class="flex h-7 w-7 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
+                      <button type="button" data-st-step="w-dec" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
+                      <input id="st-words-input" type="number" inputmode="numeric" min="1" max="100" value="${d.goalWordCount}" class="w-12 bg-transparent text-center font-serif-brand text-lg font-bold text-hotel-navy outline-none focus:rounded-lg focus:bg-hotel-surface" />
+                      <button type="button" data-st-step="w-inc" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
                     </div>
                   </div>
                   <div class="rounded-2xl border border-hotel-line p-3">
-                    <p class="text-[11px] text-hotel-muted">목표 문장</p>
+                    <p class="text-[11px] text-hotel-muted">일일 문장</p>
                     <div class="mt-2 flex items-center justify-between">
-                      <button type="button" data-st-step="s-dec" class="flex h-7 w-7 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
-                      <span class="font-serif-brand text-lg font-bold text-hotel-gold">${d.goalSentenceCount}</span>
-                      <button type="button" data-st-step="s-inc" class="flex h-7 w-7 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
+                      <button type="button" data-st-step="s-dec" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="minus" class="h-3.5 w-3.5"></i></button>
+                      <input id="st-sentences-input" type="number" inputmode="numeric" min="1" max="50" value="${d.goalSentenceCount}" class="w-12 bg-transparent text-center font-serif-brand text-lg font-bold text-hotel-gold outline-none focus:rounded-lg focus:bg-hotel-surface" />
+                      <button type="button" data-st-step="s-inc" class="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-hotel-line text-hotel-navy"><i data-lucide="plus" class="h-3.5 w-3.5"></i></button>
                     </div>
                   </div>
                 </div>
               </section>
+
+              <!-- 이메일 변경 -->
               <section>
                 <label class="mb-2 block text-xs font-bold uppercase tracking-wider text-hotel-navy">이메일 변경</label>
                 <input id="st-email" type="email" value="${esc(d.email)}" class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3 text-sm text-hotel-navy" />
-                <div class="mt-2 flex items-center justify-between rounded-xl bg-hotel-gold-soft/70 px-3 py-2 text-[11px] text-hotel-navy">
-                  <span class="font-medium">기기 기억 자동 로그인 (${expText}까지)</span>
-                  <span class="text-[10px] font-bold uppercase ${state.dbStatus === 'cloud' ? 'text-hotel-navy' : 'text-hotel-rose'}">${state.dbStatus === 'cloud' ? 'cloud' : 'local'}</span>
-                </div>
+                <p class="mt-1.5 text-[11px] text-hotel-muted">자동 로그인 유지: ${expText}까지</p>
               </section>
+
+              <!-- TTS 음성 -->
               <section class="grid grid-cols-2 gap-2.5">
                 <div class="flex rounded-xl border border-hotel-line bg-hotel-surface p-1">
                   ${['en-US', 'en-GB'].map((acc) => `<button type="button" data-st-accent="${acc}" class="flex-1 rounded-lg py-1.5 text-xs font-semibold ${d.ttsAccent === acc ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">${acc === 'en-US' ? '미국 US' : '영국 UK'}</button>`).join('')}
@@ -1481,69 +1837,67 @@
                   ${[0.8, 1.0].map((r) => `<button type="button" data-st-rate="${r}" class="flex-1 rounded-lg py-1.5 text-xs font-semibold ${Number(d.ttsRate) === r ? 'bg-hotel-gold text-white' : 'text-hotel-muted'}">${r.toFixed(1)}x</button>`).join('')}
                 </div>
               </section>
-              <div class="space-y-2.5 pt-2">
+
+              <!-- 초기화 관리 -->
+              <section class="rounded-2xl border border-hotel-line bg-hotel-surface p-3.5">
+                <p class="mb-2.5 text-[11px] font-bold uppercase tracking-wider text-hotel-muted">변경 사항 · 진행도 초기화</p>
+                <div class="grid grid-cols-2 gap-2">
+                  <button type="button" data-action="reset-settings"
+                    class="inline-flex items-center justify-center gap-1 rounded-xl border border-hotel-line bg-white py-2.5 text-[11px] font-semibold text-hotel-navy active:scale-95">
+                    <i data-lucide="rotate-ccw" class="h-3 w-3 text-hotel-gold"></i>
+                    테마·설정 초기화
+                  </button>
+                  <button type="button" data-action="reset-all-progress"
+                    class="inline-flex items-center justify-center gap-1 rounded-xl border border-status-todo-border bg-status-todo-bg py-2.5 text-[11px] font-bold text-status-todo-text active:scale-95">
+                    <i data-lucide="trash-2" class="h-3 w-3"></i>
+                    진행도·테스트 초기화
+                  </button>
+                </div>
+              </section>
+
+              <div class="space-y-2.5 pt-1">
                 <button type="submit" class="w-full rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white">변경 사항 저장</button>
-                <button type="button" data-action="logout" class="w-full rounded-2xl border border-hotel-rose/25 bg-hotel-rose-soft py-3 text-xs font-semibold text-hotel-rose">현재 기기 자동 로그인 해제</button>
+                <button type="button" data-action="logout" class="w-full rounded-2xl border border-status-todo-border bg-status-todo-bg py-3 text-xs font-semibold text-status-todo-text">현재 기기 자동 로그인 해제</button>
               </div>
             </form>
           </div>
         </div>`;
     }
 
-    // 2. Schedule Modal
-    if (state.showScheduleModal) {
-      const weeks = Array.from(new Set(schedule.map((d) => d.week)));
-      const days = schedule.filter((d) => d.week === state.scheduleWeek);
-      html += `
-        <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
-          <div class="flex max-h-[85dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white shadow-floating">
-            <div class="flex items-center justify-between border-b border-hotel-line px-5 py-4">
-              <h3 class="text-base font-bold text-hotel-navy">365일 연간 로드맵</h3>
-              <button type="button" data-action="close-schedule" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
-            </div>
-            <div class="no-scrollbar flex gap-1.5 overflow-x-auto border-b border-hotel-line px-5 py-3">
-              ${weeks.map((w) => `<button type="button" data-sched-week="${w}" class="shrink-0 rounded-full px-3 py-1 text-xs font-semibold ${state.scheduleWeek === w ? 'bg-hotel-navy text-white' : 'bg-hotel-surface text-hotel-muted'}">${w}</button>`).join('')}
-            </div>
-            <div class="flex-1 space-y-2.5 overflow-y-auto px-5 py-4 safe-bottom">
-              ${days
-                .map((d) => {
-                  const done = d.status === 'completed';
-                  return `<div class="flex items-center justify-between rounded-2xl border ${d.day === currentDay ? 'border-hotel-gold bg-hotel-gold-soft/50' : 'border-hotel-line bg-white'} p-3.5">
-                    <button type="button" data-sched-jump="${d.day}" data-role="${d.role}" class="min-w-0 flex-1 text-left">
-                      <span class="text-xs font-bold text-hotel-navy">Day ${d.day}</span>
-                      <span class="ml-1.5 text-[11px] text-hotel-muted">${formatDisplayDate(d.date)}</span>
-                      <p class="mt-0.5 truncate text-xs font-medium text-hotel-ink">${esc(d.theme)}</p>
-                    </button>
-                    <button type="button" data-toggle-day="${d.day}" class="ml-3 rounded-xl px-2.5 py-1.5 text-[11px] font-semibold ${done ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-hotel-surface text-hotel-muted'}">${done ? '완료' : '미완료'}</button>
-                  </div>`;
-                })
-                .join('')}
-            </div>
-          </div>
-        </div>`;
-    }
-
-    // 3. Add Custom Item Modal
-    if (state.showAddModal) {
+    // 3. Slang Roulette Modal
+    if (state.showSlangModal) {
+      if (state.slangPicked.length === 0) spinSlang();
       html += `
         <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
           <div class="w-full max-w-[430px] rounded-t-3xl bg-white p-5 shadow-floating safe-bottom">
             <div class="mb-4 flex items-center justify-between">
-              <h3 class="text-base font-bold text-hotel-navy">Day ${state.selectedDay} 신규 항목 추가</h3>
-              <button type="button" data-action="close-add-item" class="rounded-full p-1.5 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
+              <div>
+                <h2 class="text-base font-bold text-hotel-navy">오늘의 슬랭 룰렛</h2>
+                <p class="text-[11px] text-hotel-gold font-semibold">${esc(state.slangModeLabel)}</p>
+              </div>
+              <button type="button" data-action="close-slang" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
             </div>
-            <form id="add-item-form" class="space-y-3">
-              <select id="add-type" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs font-semibold text-hotel-navy">
-                <option value="word">단어</option>
-                <option value="sentence">예문</option>
-                <option value="slang">슬랭</option>
-              </select>
-              <input id="add-en" required type="text" placeholder="영어 표현 또는 문장" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-sm" />
-              <input id="add-ko" required type="text" placeholder="한글 뜻" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-sm" />
-              <input id="add-meta" type="text" placeholder="품사·발음 또는 안전태그([손님/비즈니스 OK] 등)" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs" />
-              <textarea id="add-tip" rows="2" placeholder="실전 뉘앙스 & 팁" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs"></textarea>
-              <button type="submit" class="w-full rounded-2xl bg-hotel-navy py-3 text-sm font-semibold text-white">학습장에 추가하기</button>
-            </form>
+            <div class="space-y-2.5">
+              ${state.slangPicked
+                .map(
+                  (s) => `
+                <div class="rounded-2xl border border-hotel-line bg-hotel-surface p-4">
+                  <div class="flex items-center justify-between">
+                    <span class="rounded-md bg-hotel-rose-soft px-2 py-0.5 text-[10px] font-bold text-hotel-rose">${esc(s.safetyTag || s.meta)}</span>
+                    <button type="button" data-speak="${esc(s.english)}" class="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy shadow-sm">
+                      <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
+                    </button>
+                  </div>
+                  <p class="mt-2 text-base font-bold text-hotel-navy">${esc(s.english)}</p>
+                  <p class="mt-0.5 text-xs font-medium text-hotel-ink">${esc(s.korean)}</p>
+                  <p class="mt-1.5 text-[11px] text-hotel-muted">${esc(s.tip)}</p>
+                </div>`
+                )
+                .join('')}
+            </div>
+            <button type="button" data-action="spin-slang" class="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white">
+              <i data-lucide="dices" class="h-4 w-4 text-hotel-gold"></i> 다시 뽑기
+            </button>
           </div>
         </div>`;
     }
@@ -1551,9 +1905,18 @@
     return html;
   }
 
-  function render() {
+  // ---------------------------------------------------------------------------
+  // Root Render
+  // ---------------------------------------------------------------------------
+  function render(options) {
     const root = document.getElementById('app');
     if (!root) return;
+
+    // 버튼 클릭 후 재렌더링 시 스크롤이 맨 위로 튀는 현상 방지
+    const resetScroll = Boolean(options && options.resetScroll);
+    const prevWinY = resetScroll ? 0 : window.scrollY;
+    const prevScrollBox = root.querySelector('[data-scroll-box]');
+    const prevModalY = prevScrollBox ? prevScrollBox.scrollTop : 0;
 
     if (state.loading) {
       root.innerHTML = `
@@ -1567,58 +1930,38 @@
       return;
     }
 
-    if (!state.bundle.profile) {
+    if (!state.bundle.profile || state.view === 'onboarding') {
       root.innerHTML = renderOnboarding();
       if (window.lucide) window.lucide.createIcons();
       bindEvents();
+      window.scrollTo(0, prevWinY);
       return;
     }
 
     const profile = state.bundle.profile;
-    const currentDay = getCurrentDayNumber(profile.targetDate);
-    const schedule = generate365Schedule(profile.targetDate, state.bundle.dayStatusMap);
-    const items = getAllItems();
-
-    let tabHtml = '';
-    if (state.activeTab === 'home') tabHtml = renderHome(profile, currentDay, schedule, items);
-    else if (state.activeTab === 'study') tabHtml = renderStudy(profile, schedule, items);
-    else if (state.activeTab === 'test') tabHtml = renderTest(items);
-    else if (state.activeTab === 'review') tabHtml = renderReview(currentDay, schedule, items);
-    else tabHtml = renderSlang(items);
-
-    const navItems = [
-      { id: 'home', l: '홈', icon: 'home' },
-      { id: 'study', l: '학습', icon: 'book-open' },
-      { id: 'test', l: '테스트', icon: 'clipboard-check' },
-      { id: 'review', l: '오답·영작', icon: 'pen-tool' },
-      { id: 'slang', l: '슬랭', icon: 'dices' },
-    ];
+    const allItems = getAllItems();
+    let pageHtml = '';
+    if (state.view === 'home') pageHtml = renderHome(profile, allItems);
+    else if (state.view === 'week') pageHtml = renderWeekView(profile, allItems);
+    else if (state.view === 'test') pageHtml = renderTestView();
+    else pageHtml = renderReviewView(allItems);
 
     root.innerHTML = `
       <div class="min-h-[100dvh] bg-hotel-surface">
         <div class="mx-auto min-h-[100dvh] max-w-[430px] bg-white shadow-card">
-          <main class="px-4 pt-4 pb-nav-safe safe-top">${tabHtml}</main>
-          <nav class="fixed bottom-0 left-1/2 z-40 w-full max-w-[430px] -translate-x-1/2 border-t border-hotel-line bg-white/95 backdrop-blur-md safe-bottom">
-            <div class="grid grid-cols-5 px-2 pt-2 pb-1">
-              ${navItems
-                .map((n) => {
-                  const active = state.activeTab === n.id;
-                  return `<button type="button" data-nav="${n.id}" class="flex flex-col items-center justify-center gap-1 py-1">
-                    <span class="flex h-7 w-11 items-center justify-center rounded-full ${active ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">
-                      <i data-lucide="${n.icon}" class="h-4 w-4"></i>
-                    </span>
-                    <span class="text-[10px] font-semibold ${active ? 'text-hotel-navy' : 'text-hotel-muted'}">${n.l}</span>
-                  </button>`;
-                })
-                .join('')}
-            </div>
-          </nav>
-          ${renderModals(schedule, currentDay)}
+          <main class="px-4 pt-4 safe-top safe-bottom">${pageHtml}</main>
+          ${renderModals(profile)}
         </div>
       </div>`;
 
     if (window.lucide) window.lucide.createIcons();
     bindEvents();
+
+    window.scrollTo(0, prevWinY);
+    const nextScrollBox = root.querySelector('[data-scroll-box]');
+    if (nextScrollBox && !resetScroll) {
+      nextScrollBox.scrollTop = prevModalY;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1628,7 +1971,7 @@
     const root = document.getElementById('app');
     if (!root) return;
 
-    // Onboarding
+    // Onboarding events
     root.querySelectorAll('[data-ob-theme]').forEach((btn) => {
       btn.onclick = () => {
         const t = btn.getAttribute('data-ob-theme');
@@ -1640,30 +1983,79 @@
         render();
       };
     });
-    const obDate = root.querySelector('#ob-date');
-    if (obDate) obDate.onchange = (e) => (state.obTargetDate = e.target.value);
-    const obEmail = root.querySelector('#ob-email');
-    if (obEmail) obEmail.oninput = (e) => (state.obEmail = e.target.value);
-
-    root.querySelectorAll('[data-ob-period]').forEach((btn) => {
+    root.querySelectorAll('[data-ob-remove-theme]').forEach((btn) => {
       btn.onclick = () => {
-        state.obPeriod = btn.getAttribute('data-ob-period');
-        state.obWords = Number(btn.getAttribute('data-w'));
-        state.obSentences = Number(btn.getAttribute('data-s'));
+        const t = btn.getAttribute('data-ob-remove-theme');
+        state.obCustomThemes = (state.obCustomThemes || []).filter((x) => x !== t);
+        const nextSelected = state.obThemes.filter((x) => x !== t);
+        state.obThemes = nextSelected.length > 0 ? nextSelected : [THEMES[0]];
         render();
       };
     });
+    const addObCustomTheme = () => {
+      const raw = (state.obThemeDraft || '').trim().replace(/\s+/g, ' ');
+      if (!raw) return;
+      if (!THEMES.includes(raw) && !(state.obCustomThemes || []).includes(raw)) {
+        state.obCustomThemes = (state.obCustomThemes || []).concat([raw]);
+      }
+      if (!state.obThemes.includes(raw)) {
+        state.obThemes = state.obThemes.concat([raw]);
+      }
+      state.obThemeDraft = '';
+      render();
+    };
+    const obThemeInput = root.querySelector('#ob-custom-theme-input');
+    if (obThemeInput) {
+      obThemeInput.oninput = (e) => (state.obThemeDraft = e.target.value);
+      obThemeInput.onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addObCustomTheme();
+        }
+      };
+    }
+    const obAddThemeBtn = root.querySelector('#ob-add-theme-btn');
+    if (obAddThemeBtn) obAddThemeBtn.onclick = addObCustomTheme;
+    const obStart = root.querySelector('#ob-start');
+    if (obStart) obStart.onchange = (e) => (state.obStartDate = e.target.value);
+    const obEnd = root.querySelector('#ob-end');
+    if (obEnd) obEnd.onchange = (e) => (state.obEndDate = e.target.value);
+    const obEmail = root.querySelector('#ob-email');
+    if (obEmail) obEmail.oninput = (e) => (state.obEmail = e.target.value);
     root.querySelectorAll('[data-ob-step]').forEach((btn) => {
       btn.onclick = () => {
         const s = btn.getAttribute('data-ob-step');
         if (s === 'w-dec') state.obWords = Math.max(1, state.obWords - 1);
-        if (s === 'w-inc') state.obWords += 1;
+        if (s === 'w-inc') state.obWords = Math.min(100, state.obWords + 1);
         if (s === 's-dec') state.obSentences = Math.max(1, state.obSentences - 1);
-        if (s === 's-inc') state.obSentences += 1;
+        if (s === 's-inc') state.obSentences = Math.min(50, state.obSentences + 1);
         render();
       };
     });
-
+    const obWordsInput = root.querySelector('#ob-words-input');
+    if (obWordsInput) {
+      obWordsInput.oninput = (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (!Number.isNaN(v)) state.obWords = Math.min(100, Math.max(1, v));
+      };
+      obWordsInput.onblur = (e) => {
+        const v = parseInt(e.target.value, 10);
+        state.obWords = Number.isNaN(v) ? 12 : Math.min(100, Math.max(1, v));
+        e.target.value = String(state.obWords);
+      };
+    }
+    const obSentsInput = root.querySelector('#ob-sentences-input');
+    if (obSentsInput) {
+      obSentsInput.oninput = (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (!Number.isNaN(v)) state.obSentences = Math.min(50, Math.max(1, v));
+      };
+      obSentsInput.onblur = (e) => {
+        const v = parseInt(e.target.value, 10);
+        state.obSentences = Number.isNaN(v) ? 3 : Math.min(50, Math.max(1, v));
+        e.target.value = String(state.obSentences);
+      };
+    }
     const obForm = root.querySelector('#ob-form');
     if (obForm) {
       obForm.onsubmit = async (e) => {
@@ -1674,35 +2066,58 @@
           render();
           return;
         }
+        if (parseISODate(state.obEndDate) < parseISODate(state.obStartDate)) {
+          state.obError = '마감일은 시작일 이후로 설정해 주세요.';
+          render();
+          return;
+        }
         state.obError = '';
         try {
           state.bundle = await loginWithEmail({
             email: em,
             selectedThemes: state.obThemes,
-            targetDate: state.obTargetDate,
-            goalPeriod: state.obPeriod,
+            targetDate: state.obStartDate,
+            endDate: state.obEndDate,
             goalWordCount: state.obWords,
             goalSentenceCount: state.obSentences,
           });
-          state.selectedDay = getCurrentDayNumber(state.obTargetDate);
-          loadTestWeekAnswers('W01');
-          state.activeTab = 'home';
+          state.view = 'home';
           render();
-        } catch (err) {
-          state.obError = err && err.message ? err.message : '로그인 중 오류가 발생했습니다.';
+        } catch {
+          state.obError = '저장 중 오류가 발생했습니다. 다시 시도해 주세요.';
           render();
         }
       };
     }
 
-    // Navigation
-    root.querySelectorAll('[data-nav]').forEach((el) => {
+    // Navigation & Drill-down
+    root.querySelectorAll('[data-open-week]').forEach((el) => {
       el.onclick = () => {
-        const tab = el.getAttribute('data-nav');
-        const day = el.getAttribute('data-day');
-        if (day) state.selectedDay = Number(day);
-        if (tab === 'test') loadTestWeekAnswers(state.testWeek);
-        state.activeTab = tab;
+        state.activeWeekNum = Number(el.getAttribute('data-open-week'));
+        state.activeSlotIndex = 0;
+        state.fcIndex = 0;
+        state.fcRevealed = false;
+        state.view = 'week';
+        window.scrollTo(0, 0);
+        render();
+        ensureSharedPoolForWeek(state.activeWeekNum, state.bundle.profile);
+      };
+    });
+    root.querySelectorAll('[data-slot]').forEach((el) => {
+      el.onclick = () => {
+        state.activeSlotIndex = Number(el.getAttribute('data-slot'));
+        state.fcIndex = 0;
+        state.fcRevealed = false;
+        render();
+      };
+    });
+    root.querySelectorAll('[data-start-test]').forEach((el) => {
+      el.onclick = () => startWeeklyTest(Number(el.getAttribute('data-start-test')));
+    });
+    root.querySelectorAll('[data-open-review]').forEach((el) => {
+      el.onclick = () => {
+        state.activeWeekNum = Number(el.getAttribute('data-open-review'));
+        state.view = 'review';
         window.scrollTo(0, 0);
         render();
       };
@@ -1716,31 +2131,18 @@
       };
     });
 
-    // Quick status cycle (Home)
-    root.querySelectorAll('[data-cycle-status]').forEach((el) => {
+    // Study item controls
+    root.querySelectorAll('[data-expand]').forEach((el) => {
       el.onclick = () => {
-        const id = el.getAttribute('data-cycle-status');
-        const cur = state.bundle.studyStatusMap[id] || 'unstudied';
-        const next = cur === 'unstudied' ? 'learning' : cur === 'learning' ? 'mastered' : cur === 'mastered' ? 'review' : 'unstudied';
-        updateItemStatus(id, next);
+        const id = el.getAttribute('data-expand');
+        state.studyExpandedId = state.studyExpandedId === id ? null : id;
+        render();
       };
     });
-
-    // Direct status set
     root.querySelectorAll('[data-set-status]').forEach((el) => {
       el.onclick = (e) => {
         e.stopPropagation();
         updateItemStatus(el.getAttribute('data-set-status'), el.getAttribute('data-val'));
-      };
-    });
-
-    // Study controls
-    root.querySelectorAll('[data-study-day]').forEach((el) => {
-      el.onclick = () => {
-        state.selectedDay = Number(el.getAttribute('data-study-day'));
-        state.fcIndex = 0;
-        state.fcRevealed = false;
-        render();
       };
     });
     root.querySelectorAll('[data-study-mode]').forEach((el) => {
@@ -1751,97 +2153,57 @@
         render();
       };
     });
-    root.querySelectorAll('[data-study-type]').forEach((el) => {
+    root.querySelectorAll('[data-study-filter]').forEach((el) => {
       el.onclick = () => {
-        state.studyType = el.getAttribute('data-study-type');
+        state.studyOnlyReview = el.getAttribute('data-study-filter') === 'review';
         state.fcIndex = 0;
+        state.fcRevealed = false;
         render();
       };
     });
-    root.querySelectorAll('[data-study-status]').forEach((el) => {
-      el.onclick = () => {
-        state.studyStatus = el.getAttribute('data-study-status');
-        state.fcIndex = 0;
-        render();
-      };
-    });
-    root.querySelectorAll('[data-expand]').forEach((el) => {
-      el.onclick = () => {
-        const id = el.getAttribute('data-expand');
-        state.studyExpandedId = state.studyExpandedId === id ? null : id;
-        render();
-      };
-    });
-    const studySearch = root.querySelector('#study-search');
-    if (studySearch) {
-      studySearch.oninput = (e) => {
-        state.studySearch = e.target.value;
-        state.fcIndex = 0;
-        render();
-        const inp = document.getElementById('study-search');
-        if (inp) {
-          inp.focus();
-          inp.setSelectionRange(inp.value.length, inp.value.length);
-        }
-      };
-    }
 
-    // Test controls
-    const testWeekSel = root.querySelector('#test-week-select');
-    if (testWeekSel) {
-      testWeekSel.onchange = (e) => {
-        state.testWeek = e.target.value;
-        loadTestWeekAnswers(state.testWeek);
-        render();
-      };
-    }
-    root.querySelectorAll('[data-test-reveal]').forEach((el) => {
+    // Test quiz answer
+    root.querySelectorAll('[data-test-answer]').forEach((el) => {
       el.onclick = () => {
-        const id = el.getAttribute('data-test-reveal');
-        state.testRevealedMap[id] = !state.testRevealedMap[id];
-        render();
-      };
-    });
-    root.querySelectorAll('[data-test-ox]').forEach((el) => {
-      el.onclick = () => {
-        const id = el.getAttribute('data-test-ox');
-        const type = el.getAttribute('data-type');
-        const res = el.getAttribute('data-res');
-        state.testAnswers[id] = Object.assign({}, state.testAnswers[id], {
-          itemId: id,
-          itemType: type,
-          result: res,
-        });
-        render();
+        const q = state.testQueue[state.testIndex];
+        if (!q) return;
+        state.testAnswers[q.id] = el.getAttribute('data-test-answer');
+        if (state.testIndex >= state.testQueue.length - 1) {
+          finishWeeklyTest();
+        } else {
+          state.testIndex += 1;
+          state.testRevealed = false;
+          render();
+        }
       };
     });
 
     // Review controls
-    const revWeekSel = root.querySelector('#review-week-select');
-    if (revWeekSel) {
-      revWeekSel.onchange = (e) => {
-        state.reviewWeek = e.target.value;
-        render();
-      };
-    }
-    root.querySelectorAll('[data-retry-res]').forEach((el) => {
+    root.querySelectorAll('[data-retry-resolve]').forEach((el) => {
       el.onclick = () => {
-        const id = el.getAttribute('data-retry-res');
-        const val = el.getAttribute('data-val');
-        const rec = state.bundle.weeklyTests[state.reviewWeek];
-        if (!rec) return;
-        rec.answers = rec.answers.map((a) => (a.itemId === id ? Object.assign({}, a, { mondayRetryResult: val }) : a));
-        rec.mondayCompleted = rec.answers.filter((a) => a.result === 'X').every((a) => a.mondayRetryResult);
-        saveWeeklyTestRecord(rec);
-        updateItemStatus(id, val === 're_review' ? 'review' : 'mastered');
+        const id = el.getAttribute('data-retry-resolve');
+        const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+        const rec = state.bundle.weeklyTests[wkCode];
+        if (rec) {
+          rec.answers = rec.answers.map((a) =>
+            a.itemId === id ? Object.assign({}, a, { mondayRetryResult: 'resolved' }) : a
+          );
+          saveLocalBundle(state.bundle);
+        }
+        updateItemStatus(id, 'mastered');
       };
     });
     root.querySelectorAll('[data-chip-word]').forEach((el) => {
       el.onclick = () => {
         const w = el.getAttribute('data-chip-word');
-        const lines = getMondayOutputsForWeek(state.reviewWeek);
+        const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+        const lines = getMondayOutputsForWeek(wkCode);
         const line = Object.assign({}, lines[state.reviewActiveLine - 1]);
-        line.usedWords = line.usedWords ? (line.usedWords.includes(w) ? line.usedWords : `${line.usedWords}, ${w}`) : w;
+        line.usedWords = line.usedWords
+          ? line.usedWords.includes(w)
+            ? line.usedWords
+            : `${line.usedWords}, ${w}`
+          : w;
         saveMondayLine(line);
         render();
       };
@@ -1853,7 +2215,8 @@
       el.oninput = (e) => {
         const no = Number(el.getAttribute('data-line-no'));
         const field = el.getAttribute('data-line-field');
-        const lines = getMondayOutputsForWeek(state.reviewWeek);
+        const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+        const lines = getMondayOutputsForWeek(wkCode);
         const line = Object.assign({}, lines[no - 1]);
         line[field] = e.target.value;
         saveMondayLine(line);
@@ -1862,7 +2225,8 @@
     root.querySelectorAll('[data-line-done]').forEach((el) => {
       el.onclick = () => {
         const no = Number(el.getAttribute('data-line-done'));
-        const lines = getMondayOutputsForWeek(state.reviewWeek);
+        const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+        const lines = getMondayOutputsForWeek(wkCode);
         const line = Object.assign({}, lines[no - 1]);
         line.completed = !line.completed;
         saveMondayLine(line);
@@ -1870,56 +2234,137 @@
       };
     });
 
-    // Slang controls
-    const slangSearch = root.querySelector('#slang-search');
-    if (slangSearch) {
-      slangSearch.oninput = (e) => {
-        state.slangSearch = e.target.value;
-        render();
-        const inp = document.getElementById('slang-search');
-        if (inp) {
-          inp.focus();
-          inp.setSelectionRange(inp.value.length, inp.value.length);
+    // Quick Theme Modal toggle (전역 기본 테마 vs 주차별 커스텀 테마)
+    root.querySelectorAll('[data-quick-theme]').forEach((el) => {
+      el.onclick = async () => {
+        const t = el.getAttribute('data-quick-theme');
+        if (state.themeModalScope === 'week') {
+          const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+          const cur = getEffectiveThemesForWeek(wkCode, state.bundle.profile);
+          let next = cur;
+          if (cur.includes(t)) {
+            if (cur.length > 1) next = cur.filter((x) => x !== t);
+          } else {
+            next = cur.concat([t]);
+          }
+          state.bundle.weekThemes = Object.assign({}, state.bundle.weekThemes, { [wkCode]: next });
+          saveLocalBundle(state.bundle);
+          render();
+          if (sb && state.bundle.profile) {
+            await sb.from('custom_study_items').upsert({
+              id: 'META-WEEK-THEMES-' + state.bundle.profile.id,
+              user_id: state.bundle.profile.id,
+              item_data: { __meta: 'weekThemes', weekThemes: state.bundle.weekThemes },
+            });
+          }
+        } else {
+          const cur = state.bundle.profile.selectedThemes || [];
+          let next = cur;
+          if (cur.includes(t)) {
+            if (cur.length > 1) next = cur.filter((x) => x !== t);
+          } else {
+            next = cur.concat([t]);
+          }
+          state.bundle.profile.selectedThemes = next;
+          saveLocalBundle(state.bundle);
+          render();
+          await syncProfile(state.bundle.profile);
         }
-      };
-    }
-    root.querySelectorAll('[data-slang-filter]').forEach((el) => {
-      el.onclick = () => {
-        state.slangFilter = el.getAttribute('data-slang-filter');
-        render();
       };
     });
 
-    // Settings controls
-    root.querySelectorAll('[data-st-theme]').forEach((el) => {
-      el.onclick = () => {
-        const t = el.getAttribute('data-st-theme');
-        if (state.stDraft.selectedThemes.includes(t)) {
-          if (state.stDraft.selectedThemes.length > 1) {
-            state.stDraft.selectedThemes = state.stDraft.selectedThemes.filter((x) => x !== t);
+    root.querySelectorAll('[data-remove-custom-theme]').forEach((btn) => {
+      btn.onclick = async () => {
+        const t = btn.getAttribute('data-remove-custom-theme');
+        const nextGlobal = (state.bundle.profile.selectedThemes || []).filter((x) => x !== t);
+        state.bundle.profile.selectedThemes = nextGlobal.length > 0 ? nextGlobal : [THEMES[0]];
+        const overrides = Object.assign({}, state.bundle.weekThemes || {});
+        Object.keys(overrides).forEach((wk) => {
+          const filtered = (overrides[wk] || []).filter((x) => x !== t);
+          if (filtered.length > 0) overrides[wk] = filtered;
+          else delete overrides[wk];
+        });
+        state.bundle.weekThemes = overrides;
+        saveLocalBundle(state.bundle);
+        render();
+        await syncProfile(state.bundle.profile);
+        if (sb && state.bundle.profile) {
+          await sb.from('custom_study_items').upsert({
+            id: 'META-WEEK-THEMES-' + state.bundle.profile.id,
+            user_id: state.bundle.profile.id,
+            item_data: { __meta: 'weekThemes', weekThemes: state.bundle.weekThemes },
+          });
+        }
+      };
+    });
+
+    const customThemeForm = root.querySelector('#custom-theme-form');
+    if (customThemeForm) {
+      customThemeForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const input = root.querySelector('#custom-theme-input');
+        const raw = input ? input.value.trim().replace(/\s+/g, ' ') : '';
+        if (!raw) return;
+        if (state.themeModalScope === 'week') {
+          const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+          const cur = getEffectiveThemesForWeek(wkCode, state.bundle.profile);
+          const next = cur.includes(raw) ? cur : cur.concat([raw]);
+          state.bundle.weekThemes = Object.assign({}, state.bundle.weekThemes, { [wkCode]: next });
+          saveLocalBundle(state.bundle);
+          render();
+          if (sb && state.bundle.profile) {
+            await sb.from('custom_study_items').upsert({
+              id: 'META-WEEK-THEMES-' + state.bundle.profile.id,
+              user_id: state.bundle.profile.id,
+              item_data: { __meta: 'weekThemes', weekThemes: state.bundle.weekThemes },
+            });
           }
         } else {
-          state.stDraft.selectedThemes = state.stDraft.selectedThemes.concat([t]);
+          const cur = state.bundle.profile.selectedThemes || [];
+          const next = cur.includes(raw) ? cur : cur.concat([raw]);
+          state.bundle.profile.selectedThemes = next;
+          saveLocalBundle(state.bundle);
+          render();
+          await syncProfile(state.bundle.profile);
         }
-        render();
       };
-    });
-    root.querySelectorAll('[data-st-period]').forEach((el) => {
-      el.onclick = () => {
-        state.stDraft.goalPeriod = el.getAttribute('data-st-period');
-        render();
-      };
-    });
+    }
+
+    // Settings Modal controls
     root.querySelectorAll('[data-st-step]').forEach((el) => {
       el.onclick = () => {
         const s = el.getAttribute('data-st-step');
         if (s === 'w-dec') state.stDraft.goalWordCount = Math.max(1, state.stDraft.goalWordCount - 1);
-        if (s === 'w-inc') state.stDraft.goalWordCount += 1;
+        if (s === 'w-inc') state.stDraft.goalWordCount = Math.min(100, state.stDraft.goalWordCount + 1);
         if (s === 's-dec') state.stDraft.goalSentenceCount = Math.max(1, state.stDraft.goalSentenceCount - 1);
-        if (s === 's-inc') state.stDraft.goalSentenceCount += 1;
+        if (s === 's-inc') state.stDraft.goalSentenceCount = Math.min(50, state.stDraft.goalSentenceCount + 1);
         render();
       };
     });
+    const stWordsInput = root.querySelector('#st-words-input');
+    if (stWordsInput) {
+      stWordsInput.oninput = (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (!Number.isNaN(v)) state.stDraft.goalWordCount = Math.min(100, Math.max(1, v));
+      };
+      stWordsInput.onblur = (e) => {
+        const v = parseInt(e.target.value, 10);
+        state.stDraft.goalWordCount = Number.isNaN(v) ? 12 : Math.min(100, Math.max(1, v));
+        e.target.value = String(state.stDraft.goalWordCount);
+      };
+    }
+    const stSentsInput = root.querySelector('#st-sentences-input');
+    if (stSentsInput) {
+      stSentsInput.oninput = (e) => {
+        const v = parseInt(e.target.value, 10);
+        if (!Number.isNaN(v)) state.stDraft.goalSentenceCount = Math.min(50, Math.max(1, v));
+      };
+      stSentsInput.onblur = (e) => {
+        const v = parseInt(e.target.value, 10);
+        state.stDraft.goalSentenceCount = Number.isNaN(v) ? 3 : Math.min(50, Math.max(1, v));
+        e.target.value = String(state.stDraft.goalSentenceCount);
+      };
+    }
     root.querySelectorAll('[data-st-accent]').forEach((el) => {
       el.onclick = () => {
         state.stDraft.ttsAccent = el.getAttribute('data-st-accent');
@@ -1932,8 +2377,10 @@
         render();
       };
     });
-    const stDate = root.querySelector('#st-date');
-    if (stDate) stDate.onchange = (e) => (state.stDraft.targetDate = e.target.value);
+    const stStart = root.querySelector('#st-start');
+    if (stStart) stStart.onchange = (e) => (state.stDraft.targetDate = e.target.value);
+    const stEnd = root.querySelector('#st-end');
+    if (stEnd) stEnd.onchange = (e) => (state.stDraft.endDate = e.target.value);
     const stEmail = root.querySelector('#st-email');
     if (stEmail) stEmail.oninput = (e) => (state.stDraft.email = e.target.value);
 
@@ -1949,7 +2396,7 @@
             email: nextEmail,
             selectedThemes: state.stDraft.selectedThemes,
             targetDate: state.stDraft.targetDate,
-            goalPeriod: state.stDraft.goalPeriod,
+            endDate: state.stDraft.endDate,
             goalWordCount: state.stDraft.goalWordCount,
             goalSentenceCount: state.stDraft.goalSentenceCount,
           });
@@ -1962,113 +2409,84 @@
           saveLocalBundle(state.bundle);
           await syncProfile(state.bundle.profile);
         }
-        state.showSettings = false;
+        state.showSettingsModal = false;
         render();
       };
     }
 
-    const importInput = root.querySelector('#import-json-input');
-    if (importInput) {
-      importInput.onchange = async (e) => {
-        const f = e.target.files && e.target.files[0];
-        if (!f) return;
-        try {
-          const parsed = JSON.parse(await f.text());
-          state.bundle = Object.assign(emptyBundle(), state.bundle, parsed);
-          saveLocalBundle(state.bundle);
-          state.showSettings = false;
-          render();
-        } catch {}
-      };
-    }
-
-    // Schedule modal controls
-    root.querySelectorAll('[data-sched-week]').forEach((el) => {
-      el.onclick = () => {
-        state.scheduleWeek = el.getAttribute('data-sched-week');
-        render();
-      };
-    });
-    root.querySelectorAll('[data-toggle-day]').forEach((el) => {
-      el.onclick = () => toggleDayStatus(Number(el.getAttribute('data-toggle-day')));
-    });
-    root.querySelectorAll('[data-sched-jump]').forEach((el) => {
-      el.onclick = () => {
-        const day = Number(el.getAttribute('data-sched-jump'));
-        const role = el.getAttribute('data-role');
-        state.showScheduleModal = false;
-        state.selectedDay = day;
-        state.activeTab = role === 'sunday_test' ? 'test' : role === 'monday_review' ? 'review' : 'study';
-        render();
-      };
-    });
-
-    // Add item form
-    const addForm = root.querySelector('#add-item-form');
-    if (addForm) {
-      addForm.onsubmit = (e) => {
-        e.preventDefault();
-        const type = root.querySelector('#add-type').value;
-        const english = root.querySelector('#add-en').value.trim();
-        const korean = root.querySelector('#add-ko').value.trim();
-        const meta = root.querySelector('#add-meta').value.trim();
-        const tip = root.querySelector('#add-tip').value.trim();
-        if (!english || !korean) return;
-        const dayMeta = getThemeForDay(state.selectedDay);
-        const item = {
-          id: 'CUSTOM-' + Date.now(),
-          week: dayMeta.week,
-          day: state.selectedDay,
-          type,
-          theme: dayMeta.theme,
-          english,
-          korean,
-          meta: meta || (type === 'slang' ? '[손님/비즈니스 OK]' : '직접 추가'),
-          tip: tip || '실전 활용 메모',
-          blankEnglish:
-            type === 'sentence'
-              ? english.split(' ').map((w, i) => (i % 3 === 2 ? '_____' : w)).join(' ')
-              : undefined,
-          safetyTag: type === 'slang' ? meta || '[손님/비즈니스 OK]' : undefined,
-          status: 'unstudied',
-        };
-        state.bundle.customItems.push(item);
-        saveLocalBundle(state.bundle);
-        if (sb && state.bundle.profile) {
-          sb.from('custom_study_items')
-            .upsert({ id: item.id, user_id: state.bundle.profile.id, item_data: item })
-            .then(() => {});
-        }
-        state.showAddModal = false;
-        render();
-      };
-    }
-
-    // Generic data-action handlers
+    // Generic actions
     root.querySelectorAll('[data-action]').forEach((el) => {
       el.onclick = async () => {
         const act = el.getAttribute('data-action');
-        if (act === 'open-settings') {
+        if (act === 'go-home') {
+          state.view = 'home';
+          render({ resetScroll: true });
+        } else if (act === 'open-onboarding') {
+          const p = state.bundle.profile;
+          if (p) {
+            state.obThemes = (p.selectedThemes && p.selectedThemes.length) ? [...p.selectedThemes] : [...THEMES];
+            state.obCustomThemes = state.obThemes.filter((t) => !THEMES.includes(t));
+            state.obThemeDraft = '';
+            state.obStartDate = p.targetDate || '2026-12-01';
+            state.obEndDate = p.endDate || '2027-02-28';
+            state.obWords = Number(p.goalWordCount || 12);
+            state.obSentences = Number(p.goalSentenceCount || 3);
+            state.obEmail = p.email || '';
+          }
+          state.obError = '';
+          state.view = 'onboarding';
+          render({ resetScroll: true });
+        } else if (act === 'open-theme') {
+          state.themeModalScope = 'global';
+          state.showThemeModal = true;
+          render();
+        } else if (act === 'open-week-theme') {
+          state.themeModalScope = 'week';
+          state.showThemeModal = true;
+          render();
+        } else if (act === 'reset-week-theme') {
+          const wkCode = 'W' + String(state.activeWeekNum).padStart(2, '0');
+          if (state.bundle.weekThemes && state.bundle.weekThemes[wkCode]) {
+            delete state.bundle.weekThemes[wkCode];
+            saveLocalBundle(state.bundle);
+            if (sb && state.bundle.profile) {
+              await sb.from('custom_study_items').upsert({
+                id: 'META-WEEK-THEMES-' + state.bundle.profile.id,
+                user_id: state.bundle.profile.id,
+                item_data: { __meta: 'weekThemes', weekThemes: state.bundle.weekThemes },
+              });
+            }
+          }
+          render();
+        } else if (act === 'close-theme') {
+          state.showThemeModal = false;
+          render();
+          if (state.view === 'week') {
+            ensureSharedPoolForWeek(state.activeWeekNum, state.bundle.profile);
+          }
+        } else if (act === 'retry-pool') {
+          const wk = el.getAttribute('data-pool-week');
+          const th = el.getAttribute('data-pool-theme');
+          if (wk && th) ensureSharedPoolForTheme(wk, th, state.bundle.profile, true);
+        } else if (act === 'open-settings') {
           state.stDraft = JSON.parse(JSON.stringify(state.bundle.profile));
-          state.showSettings = true;
+          state.showSettingsModal = true;
           render();
           checkCloudConnection().then(() => {
-            if (state.showSettings) render();
+            if (state.showSettingsModal) render();
           });
         } else if (act === 'close-settings') {
-          state.showSettings = false;
+          state.showSettingsModal = false;
           render();
-        } else if (act === 'open-schedule') {
-          state.showScheduleModal = true;
+        } else if (act === 'open-slang') {
+          spinSlang();
+          state.showSlangModal = true;
           render();
-        } else if (act === 'close-schedule') {
-          state.showScheduleModal = false;
+        } else if (act === 'close-slang') {
+          state.showSlangModal = false;
           render();
-        } else if (act === 'open-add-item') {
-          state.showAddModal = true;
-          render();
-        } else if (act === 'close-add-item') {
-          state.showAddModal = false;
+        } else if (act === 'spin-slang') {
+          spinSlang();
           render();
         } else if (act === 'fc-flip') {
           state.fcRevealed = !state.fcRevealed;
@@ -2085,66 +2503,83 @@
           state.fcIndex += 1;
           state.fcRevealed = false;
           render();
-        } else if (act === 'test-reveal-all') {
-          state.testRevealAll = !state.testRevealAll;
+        } else if (act === 'test-reveal-one') {
+          state.testRevealed = true;
           render();
         } else if (act === 'test-toggle-dir') {
           state.testDirection = state.testDirection === 'en_to_ko' ? 'ko_to_en' : 'en_to_ko';
           render();
-        } else if (act === 'save-weekly-test') {
-          const wkItems = getAllItems().filter((i) => i.week === state.testWeek);
-          const answers = wkItems.map((it) => ({
-            itemId: it.id,
-            itemType: it.type,
-            result: state.testAnswers[it.id]?.result || null,
-            mondayRetryResult: state.testAnswers[it.id]?.mondayRetryResult || null,
-          }));
-          const ok = answers.filter((a) => a.result === 'O').length;
-          const ng = answers.filter((a) => a.result === 'X').length;
-          const scorePercent = wkItems.length ? Math.round((ok / wkItems.length) * 100) : 0;
-          saveWeeklyTestRecord({
-            week: state.testWeek,
-            wordDirection: state.testDirection,
-            answers,
-            scorePercent,
-            completedAt: new Date().toISOString(),
-            mondayCompleted: false,
-            weeklyNote: '',
-          });
-          state.testNotice = `${state.testWeek} 테스트 저장 완료! X 항목 ${ng}개가 월요일 오답 노트로 자동 전송되었습니다.`;
-          render();
         } else if (act === 'review-toggle-en') {
           state.reviewHideEn = !state.reviewHideEn;
           render();
-        } else if (act === 'spin-slang') {
-          const all = getAllItems().filter((i) => i.type === 'slang');
-          if (!all.length) return;
-          const first = all[Math.floor(Math.random() * all.length)];
-          if (first.english.length < 42 && all.length > 1) {
-            const others = all.filter((s) => s.id !== first.id);
-            const second = others[Math.floor(Math.random() * others.length)];
-            state.slangPicked = [first, second];
-            state.slangModeLabel = '2개 배정 모드 (42자 미만 짧은 표현)';
-          } else {
-            state.slangPicked = [first];
-            state.slangModeLabel = '1개 집중 모드 (42자 이상 긴 문장)';
+        } else if (act === 'reset-current-week') {
+          const wkNum = state.activeWeekNum;
+          const wkCode = 'W' + String(wkNum).padStart(2, '0');
+          if (!window.confirm(`${wkNum}주차의 학습 진행도와 테스트·오답 기록을 모두 초기화할까요?`)) return;
+          Object.keys(state.bundle.studyStatusMap || {}).forEach((k) => {
+            if (k.startsWith(wkCode + '-')) delete state.bundle.studyStatusMap[k];
+          });
+          if (state.bundle.weeklyTests && state.bundle.weeklyTests[wkCode]) {
+            delete state.bundle.weeklyTests[wkCode];
           }
+          if (state.bundle.mondayOutputs && state.bundle.mondayOutputs[wkCode]) {
+            delete state.bundle.mondayOutputs[wkCode];
+          }
+          saveLocalBundle(state.bundle);
           render();
-        } else if (act === 'export-json') {
-          const blob = new Blob([JSON.stringify(state.bundle, null, 2)], { type: 'application/json' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `maison365-backup-${new Date().toISOString().slice(0, 10)}.json`;
-          a.click();
-          URL.revokeObjectURL(url);
+          if (sb && state.bundle.profile) {
+            const uid = state.bundle.profile.id;
+            await Promise.all([
+              sb.from('study_progress').delete().eq('user_id', uid).like('item_id', wkCode + '-%'),
+              sb.from('weekly_test_records').delete().eq('user_id', uid).eq('week', wkCode),
+              sb.from('monday_outputs').delete().eq('user_id', uid).eq('week', wkCode),
+            ]);
+          }
+        } else if (act === 'reset-settings') {
+          if (!window.confirm('테마(기본 5개), 주차별 맞춤 테마, 일일 학습량(단어 12·문장 3), 음성 설정을 기본값으로 초기화할까요?')) return;
+          const resetProfile = Object.assign({}, state.bundle.profile, {
+            selectedThemes: [...THEMES],
+            goalWordCount: 12,
+            goalSentenceCount: 3,
+            ttsAccent: 'en-US',
+            ttsRate: 1.0,
+          });
+          state.bundle.profile = resetProfile;
+          state.bundle.weekThemes = {};
+          state.stDraft = JSON.parse(JSON.stringify(resetProfile));
+          saveLocalBundle(state.bundle);
+          render();
+          await syncProfile(resetProfile);
+          if (sb && resetProfile.id) {
+            await sb.from('custom_study_items').upsert({
+              id: 'META-WEEK-THEMES-' + resetProfile.id,
+              user_id: resetProfile.id,
+              item_data: { __meta: 'weekThemes', weekThemes: {} },
+            });
+          }
+        } else if (act === 'reset-all-progress') {
+          if (!window.confirm('모든 주차의 학습 진행도, 주간 테스트 점수, 오답노트 기록을 초기화할까요? (되돌릴 수 없습니다)')) return;
+          state.bundle.studyStatusMap = {};
+          state.bundle.weeklyTests = {};
+          state.bundle.mondayOutputs = {};
+          saveLocalBundle(state.bundle);
+          state.showSettingsModal = false;
+          render();
+          if (sb && state.bundle.profile) {
+            const uid = state.bundle.profile.id;
+            await Promise.all([
+              sb.from('study_progress').delete().eq('user_id', uid),
+              sb.from('weekly_test_records').delete().eq('user_id', uid),
+              sb.from('monday_outputs').delete().eq('user_id', uid),
+            ]);
+          }
         } else if (act === 'logout') {
           const tok = localStorage.getItem(DEVICE_TOKEN_KEY) || readCookie(DEVICE_TOKEN_KEY);
           if (sb && tok) await sb.from('device_sessions').delete().eq('device_token', tok);
           clearDeviceToken();
           state.bundle.profile = null;
           saveLocalBundle(state.bundle);
-          state.showSettings = false;
+          state.showSettingsModal = false;
           render();
         }
       };
@@ -2158,10 +2593,6 @@
   Promise.all([restoreAutoSession(), checkCloudConnection()])
     .then(([restored]) => {
       state.bundle = restored;
-      if (restored.profile && restored.profile.targetDate) {
-        state.selectedDay = getCurrentDayNumber(restored.profile.targetDate);
-      }
-      loadTestWeekAnswers('W01');
     })
     .finally(() => {
       state.loading = false;
