@@ -1,13 +1,14 @@
 // ============================================================================
 // MAISON 365 — Supabase Edge Function: generate-week-content
-// 역할: (주차 + 테마) 조합을 공용 테이블(shared_curriculum_pool)에서 먼저 조회하고,
-//       최초 1회에만 Gemini API로 새 단어·예문·슬랭을 생성해 영구 저장합니다.
+// 역할:
+//   1. 기본 동작: (주차 + 테마) 조합을 공용 테이블(shared_curriculum_pool)에서 조회하고,
+//      최초 1회에만 Gemini API로 새 단어·예문·슬랭을 생성해 영구 저장합니다.
+//   2. action === 'check_grammar': 사용자가 작성한 영어 문장의 어법·자연스러움을 검사하고
+//      교정 문장과 이유를 한국어로 알기 쉽게 반환합니다.
 //
 // 배포 방법 (CLI 없이 Supabase 웹 대시보드에서 가능):
-// 1. Supabase Dashboard > Edge Functions > Deploy a new function > Via Editor
-// 2. 함수 이름: generate-week-content
-// 3. 아래 코드 전체 붙여넣기 후 Deploy
-// 4. Edge Functions > Secrets 에 GEMINI_API_KEY 등록
+// 1. Supabase Dashboard > Edge Functions > generate-week-content > Code
+// 2. 아래 코드 전체 붙여넣기 후 Deploy
 // ============================================================================
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
@@ -18,14 +19,142 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
+const GEMINI_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-flash-latest',
+];
+
+async function callGeminiJson(geminiApiKey: string, prompt: string) {
+  const requestBody = JSON.stringify({
+    contents: [{ parts: [{ text: prompt }] }],
+    generationConfig: {
+      responseMimeType: 'application/json',
+    },
+  });
+
+  let lastErrText = '';
+  for (const model of GEMINI_MODELS) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': geminiApiKey.trim(),
+      },
+      body: requestBody,
+    });
+    if (res.ok) {
+      const json = await res.json();
+      const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || '')
+        .replace(/^```json\s*/i, '')
+        .replace(/^```\s*/i, '')
+        .replace(/\s*```$/i, '')
+        .trim();
+      return { ok: true as const, data: JSON.parse(rawText) };
+    }
+    lastErrText = `${model} -> ${res.status}: ${await res.text()}`;
+    console.error('[generate-week-content] Gemini attempt failed:', lastErrText);
+  }
+
+  return { ok: false as const, error: lastErrText };
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
 
   try {
-    const { weekCode, theme: rawTheme, wordCount = 15, sentenceCount = 5 } = await req.json();
-    const theme = String(rawTheme || '').trim().replace(/\s+/g, ' ');
+    const body = await req.json();
+    const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
+
+    // -------------------------------------------------------------------------
+    // 모드 A: 사용자 영어 영작 어법 검사 (action === 'check_grammar')
+    // -------------------------------------------------------------------------
+    if (body?.action === 'check_grammar') {
+      const sentence = String(body.sentence || '').trim().slice(0, 400);
+      const koreanIntent = String(body.koreanIntent || '').trim().slice(0, 200);
+      const theme = String(body.theme || '').trim().slice(0, 80);
+
+      if (!sentence) {
+        return new Response(
+          JSON.stringify({ error: 'sentence is required' }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (!geminiApiKey) {
+        return new Response(
+          JSON.stringify({ error: 'GEMINI_API_KEY secret is not configured' }),
+          { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const grammarPrompt = `당신은 친절하고 정확한 원어민 영어 회화·문법 코치입니다.
+사용자가 직접 영작한 문장을 보고 어법상 맞는지, 원어민에게 자연스러운지 검사해 주세요.
+
+- 학습 테마: ${theme || '실전 영어'}
+- 사용자가 쓴 영어 문장: "${sentence}"
+${koreanIntent ? `- 사용자가 표현하고 싶었던 한국어 뜻: "${koreanIntent}"` : ''}
+
+아래 JSON 객체 형식으로만 응답하세요:
+{
+  "isCorrect": true 또는 false (문법 오류가 없고 자연스러우면 true, 어법 오류나 어색한 표현이 있으면 false),
+  "original": "사용자가 입력한 원문 그대로",
+  "corrected": "어법상 올바르고 원어민처럼 자연스럽게 다듬은 영어 문장 (원문이 이미 완벽하면 원문 그대로 또는 더 세련된 대안 제시)",
+  "koreanTranslation": "교정된 문장의 자연스러운 한국어 해석",
+  "reasons": [
+    {
+      "point": "틀리거나 어색한 핵심 포인트 (예: 관사 누락, 시제 불일치, 전치사 오용, 어순 등)",
+      "explanation": "왜 올바르지 않은지 영어 학습 초보자도 바로 이해할 수 있는 친절한 한국어 설명 (1~2문장)"
+    }
+  ],
+  "tip": "비슷한 상황에서 자연스럽게 응용할 수 있는 한 줄 실전 팁"
+}
+
+원문이 문법적으로 완벽하다면 reasons에는 칭찬 포인트 1개를 간단히 담아 주세요. 반드시 순수 JSON 객체만 반환하세요.`;
+
+      const aiRes = await callGeminiJson(geminiApiKey, grammarPrompt);
+      if (!aiRes.ok || !aiRes.data || typeof aiRes.data !== 'object') {
+        return new Response(
+          JSON.stringify({ error: 'Gemini grammar check failed', detail: aiRes.ok ? 'Invalid JSON' : aiRes.error }),
+          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const d = aiRes.data as Record<string, unknown>;
+      const reasons = Array.isArray(d.reasons)
+        ? d.reasons
+            .map((r: Record<string, unknown>) => ({
+              point: String(r?.point || '').trim(),
+              explanation: String(r?.explanation || '').trim(),
+            }))
+            .filter((r) => r.point || r.explanation)
+        : [];
+
+      const result = {
+        isCorrect: Boolean(d.isCorrect),
+        original: sentence,
+        corrected: String(d.corrected || sentence).trim(),
+        koreanTranslation: String(d.koreanTranslation || '').trim(),
+        reasons,
+        tip: String(d.tip || '').trim(),
+      };
+
+      return new Response(
+        JSON.stringify({ result }),
+        { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // 모드 B: 주차·테마별 공용 커리큘럼 생성 (기본 동작)
+    // -------------------------------------------------------------------------
+    const weekCode = String(body?.weekCode || '').trim();
+    const theme = String(body?.theme || '').trim().replace(/\s+/g, ' ');
+    const wordCount = body?.wordCount ?? 15;
+    const sentenceCount = body?.sentenceCount ?? 5;
 
     if (!weekCode || !theme) {
       return new Response(
@@ -36,8 +165,6 @@ Deno.serve(async (req) => {
 
     const supabaseUrl = Deno.env.get('SUPABASE_URL')!;
     const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
-    const geminiApiKey = Deno.env.get('GEMINI_API_KEY');
-
     const supabase = createClient(supabaseUrl, serviceRoleKey);
     const poolKey = `${weekCode}::${theme}`;
 
@@ -91,36 +218,15 @@ Deno.serve(async (req) => {
 
 반드시 순수 JSON 배열([{...}, ...])만 반환하세요.`;
 
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': geminiApiKey,
-        },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.7,
-          },
-        }),
-      }
-    );
-
-    if (!geminiRes.ok) {
-      const errText = await geminiRes.text();
+    const aiRes = await callGeminiJson(geminiApiKey, prompt);
+    if (!aiRes.ok) {
       return new Response(
-        JSON.stringify({ error: 'Gemini API failed', detail: errText }),
+        JSON.stringify({ error: 'Gemini API failed', detail: aiRes.error }),
         { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 
-    const geminiJson = await geminiRes.json();
-    const rawText = geminiJson?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
-    const parsed = JSON.parse(rawText);
-
+    const parsed = aiRes.data;
     if (!Array.isArray(parsed) || parsed.length === 0) {
       return new Response(
         JSON.stringify({ error: 'Invalid AI response format' }),

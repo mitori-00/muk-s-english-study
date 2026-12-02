@@ -188,6 +188,30 @@
     return Array.isArray(overrides[weekCode]) && overrides[weekCode].length > 0;
   }
 
+  function getTestWeekday(profile) {
+    if (profile && typeof profile.testWeekday === 'number' && profile.testWeekday >= 0 && profile.testWeekday <= 6) {
+      return profile.testWeekday;
+    }
+    return 0; // 기본값: 일요일
+  }
+
+  function getSchedulePreviewText(testWd) {
+    const t = typeof testWd === 'number' ? testWd : 0;
+    const studyNames = [0, 1, 2, 3, 4].map((o) => WEEKDAYS_KO[(t + 2 + o) % 7]).join('·');
+    const testName = WEEKDAYS_KO[t];
+    const reviewName = WEEKDAYS_KO[(t + 1) % 7];
+    return `학습: ${studyNames} → 테스트: ${testName} → 오답노트: ${reviewName}`;
+  }
+
+  function renderSplitProgressBar(masteredPct, reviewPct, heightClass) {
+    const m = Math.max(0, Math.min(100, Number(masteredPct) || 0));
+    const r = Math.max(0, Math.min(100 - m, Number(reviewPct) || 0));
+    return `<div class="flex w-full overflow-hidden rounded-full bg-hotel-surface ${heightClass || 'h-2'}">
+      ${m > 0 ? `<div class="h-full bg-status-done-text transition-all duration-300" style="width:${m}%"></div>` : ''}
+      ${r > 0 ? `<div class="h-full bg-status-todo-text transition-all duration-300" style="width:${r}%"></div>` : ''}
+    </div>`;
+  }
+
   function buildWeeks(profile) {
     const startStr = profile.targetDate || '2026-12-01';
     const endStr = profile.endDate || addDays(startStr, 89);
@@ -196,16 +220,23 @@
     const totalDays = Math.max(7, Math.floor((end - start) / 86400000) + 1);
     const totalWeeks = Math.min(52, Math.max(1, Math.ceil(totalDays / 7)));
 
+    // 테스트 요일 기준으로 7일 사이클 정렬: [학습 5일] → [테스트 1일] → [오답노트 1일]
+    const testWd = getTestWeekday(profile);
+    const firstStudyWd = (testWd + 2) % 7;
+    const startDow = start.getDay();
+    const backShift = (startDow - firstStudyWd + 7) % 7;
+    const firstCycleStart = addDays(startStr, -backShift);
+
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const elapsedDays = Math.floor((today - start) / 86400000);
+    const elapsedDays = Math.floor((today - parseISODate(firstCycleStart)) / 86400000);
     const currentWeekNum = Math.min(totalWeeks, Math.max(1, Math.floor(elapsedDays / 7) + 1));
 
     const weeks = [];
     for (let w = 1; w <= totalWeeks; w++) {
       const wkCode = 'W' + String(w).padStart(2, '0');
-      const wkStart = addDays(startStr, (w - 1) * 7);
-      const wkEnd = addDays(startStr, Math.min(totalDays - 1, w * 7 - 1));
+      const wkStart = addDays(firstCycleStart, (w - 1) * 7);
+      const wkEnd = addDays(wkStart, 6);
       const activeThemes = getEffectiveThemesForWeek(wkCode, profile);
       const isCustomTheme = isWeekThemeOverridden(wkCode);
 
@@ -217,12 +248,30 @@
         return {
           absDay,
           slotIndex: offset,
+          kind: 'study',
           date: dt,
           weekday: wd,
           shortTheme: getShortThemeLabel(assignedTheme),
           fullTheme: assignedTheme,
         };
       });
+      const testDate = addDays(wkStart, 5);
+      const reviewDate = addDays(wkStart, 6);
+      const testDay = {
+        slotIndex: 5,
+        kind: 'test',
+        date: testDate,
+        weekday: WEEKDAYS_KO[parseISODate(testDate).getDay()],
+        label: '테스트',
+      };
+      const reviewDay = {
+        slotIndex: 6,
+        kind: 'review',
+        date: reviewDate,
+        weekday: WEEKDAYS_KO[parseISODate(reviewDate).getDay()],
+        label: '오답노트',
+      };
+
       weeks.push({
         weekNum: w,
         weekCode: wkCode,
@@ -232,6 +281,8 @@
         isCustomTheme,
         activeThemes,
         days,
+        testDay,
+        reviewDay,
       });
     }
     return { weeks, totalWeeks, currentWeekNum };
@@ -323,13 +374,12 @@
     }
   }
 
-  function ensureSharedPoolForWeek(weekNum, profile) {
+  function ensureSharedPoolForSlot(weekNum, slotIndex, profile) {
     if (!sb || !profile) return;
     const wkCode = 'W' + String(weekNum).padStart(2, '0');
-    const activeThemes = Array.from(new Set(getEffectiveThemesForWeek(wkCode, profile)));
-    activeThemes.forEach((t) => {
-      ensureSharedPoolForTheme(wkCode, t, profile, false);
-    });
+    const activeThemes = getEffectiveThemesForWeek(wkCode, profile);
+    const slotTheme = activeThemes[slotIndex % activeThemes.length] || THEMES[0];
+    ensureSharedPoolForTheme(wkCode, slotTheme, profile, false);
   }
 
   /**
@@ -380,30 +430,50 @@
 
   function getWeekStats(weekObj, profile, allItems) {
     let totalCount = 0;
-    let doneCount = 0;
+    let masteredCount = 0;
+    let reviewCount = 0;
     const dayStats = weekObj.days.map((d) => {
       const group = getItemsForWeekSlot(weekObj.weekNum, d.slotIndex, profile, allItems);
       const t = group.all.length;
-      const done = group.all.filter((i) => i.status === 'mastered').length;
+      const mastered = group.all.filter((i) => i.status === 'mastered').length;
+      const review = group.all.filter((i) => i.status === 'review').length;
+      const studied = mastered + review;
       totalCount += t;
-      doneCount += done;
+      masteredCount += mastered;
+      reviewCount += review;
+      const masteredPercent = t ? Math.round((mastered / t) * 100) : 0;
+      const reviewPercent = t ? Math.round((review / t) * 100) : 0;
+      const percent = t ? Math.min(100, Math.round((studied / t) * 100)) : 0;
       return {
         slotIndex: d.slotIndex,
         total: t,
-        done,
-        isDone: t > 0 && done === t,
-        percent: t ? Math.round((done / t) * 100) : 0,
+        done: mastered,
+        mastered,
+        review,
+        studied,
+        isDone: t > 0 && mastered === t,
+        masteredPercent,
+        reviewPercent,
+        percent,
       };
     });
 
-    const percent = totalCount ? Math.round((doneCount / totalCount) * 100) : 0;
+    const studiedCount = masteredCount + reviewCount;
+    const masteredPercent = totalCount ? Math.round((masteredCount / totalCount) * 100) : 0;
+    const reviewPercent = totalCount ? Math.round((reviewCount / totalCount) * 100) : 0;
+    const percent = totalCount ? Math.min(100, Math.round((studiedCount / totalCount) * 100)) : 0;
     const testRecord = state.bundle.weeklyTests[weekObj.weekCode];
-    const allDaysDone = totalCount > 0 && doneCount === totalCount;
+    const allDaysDone = totalCount > 0 && masteredCount === totalCount;
     const isWeekCompleted = allDaysDone && Boolean(testRecord);
 
     return {
       totalCount,
-      doneCount,
+      doneCount: masteredCount,
+      masteredCount,
+      reviewCount,
+      studiedCount,
+      masteredPercent,
+      reviewPercent,
       percent,
       dayStats,
       allDaysDone,
@@ -455,13 +525,14 @@
 
   function mapDbProfile(row, expiresAt) {
     const start = String(row.target_date || '2026-12-01');
-    const localEnd = loadLocalBundle().profile?.endDate;
+    const localProfile = loadLocalBundle().profile || {};
     return {
       id: String(row.id),
       email: String(row.email),
       selectedThemes: Array.isArray(row.selected_themes) ? row.selected_themes : [...THEMES],
       targetDate: start,
-      endDate: row.end_date ? String(row.end_date) : localEnd || addDays(start, 89),
+      endDate: row.end_date ? String(row.end_date) : localProfile.endDate || addDays(start, 89),
+      testWeekday: typeof localProfile.testWeekday === 'number' ? localProfile.testWeekday : 0,
       goalWordCount: Number(row.goal_word_count || 12),
       goalSentenceCount: Number(row.goal_sentence_count || 3),
       ttsAccent: row.tts_accent || 'en-US',
@@ -524,6 +595,9 @@
     (custRes.data || []).forEach((r) => {
       if (r.item_data && r.item_data.__meta === 'weekThemes') {
         weekThemes = r.item_data.weekThemes || {};
+        if (typeof r.item_data.testWeekday === 'number') {
+          profile.testWeekday = r.item_data.testWeekday;
+        }
       } else if (r.item_data) {
         customItems.push(r.item_data);
       }
@@ -696,7 +770,9 @@
     bundle: emptyBundle(),
     view: 'home',
     activeWeekNum: 1,
-    activeSlotIndex: 0, // 0..4 (Day 1..5 inside the week)
+    activeSlotIndex: 0, // 0..4 study, 5 test, 6 review
+    shouldCenterFocusWeek: true,
+    shouldCenterActiveChip: false,
     // Modals
     showThemeModal: false,
     themeModalScope: 'global', // 'global' | 'week'
@@ -716,10 +792,18 @@
     // Week Study view
     studyMode: 'list', // 'list' | 'flashcard'
     studyOnlyReview: false,
+    studyListHide: 'none', // 'none' | 'english' | 'korean'
+    studyRevealedMap: {},
     studyExpandedId: null,
     fcHide: 'korean',
     fcIndex: 0,
     fcRevealed: false,
+    // Daily Writing Practice + AI Grammar Check
+    practiceDrafts: {},
+    practiceKoDrafts: {},
+    practiceResults: {},
+    practiceLoading: {},
+    practiceErrors: {},
     // Weekly Test (Card Quiz: 12 words + 3 sentences + 1~2 slangs)
     testQueue: [],
     testIndex: 0,
@@ -738,6 +822,57 @@
     loadingPoolKeys: {},
     failedPoolKeys: {},
   };
+
+  async function syncUserMeta() {
+    if (!sb || !state.bundle.profile) return;
+    await sb.from('custom_study_items').upsert({
+      id: 'META-WEEK-THEMES-' + state.bundle.profile.id,
+      user_id: state.bundle.profile.id,
+      item_data: {
+        __meta: 'weekThemes',
+        weekThemes: state.bundle.weekThemes || {},
+        testWeekday: getTestWeekday(state.bundle.profile),
+      },
+    });
+  }
+
+  async function checkPracticeGrammar(slotKey, theme) {
+    const sentence = (state.practiceDrafts[slotKey] || '').trim();
+    const koreanIntent = (state.practiceKoDrafts[slotKey] || '').trim();
+    if (!sentence) {
+      state.practiceErrors[slotKey] = '영어 문장을 먼저 입력해 주세요.';
+      render();
+      return;
+    }
+    if (!sb) {
+      state.practiceErrors[slotKey] = '클라우드 연결 시 AI 어법 검사를 사용할 수 있습니다.';
+      render();
+      return;
+    }
+    state.practiceLoading[slotKey] = true;
+    delete state.practiceErrors[slotKey];
+    render();
+    try {
+      const { data, error } = await sb.functions.invoke('generate-week-content', {
+        body: {
+          action: 'check_grammar',
+          sentence,
+          koreanIntent,
+          theme,
+        },
+      });
+      if (!error && data && data.result) {
+        state.practiceResults[slotKey] = data.result;
+      } else {
+        state.practiceErrors[slotKey] = '어법 검사에 실패했습니다. 잠시 후 다시 시도해 주세요.';
+      }
+    } catch {
+      state.practiceErrors[slotKey] = '어법 검사 중 오류가 발생했습니다.';
+    } finally {
+      delete state.practiceLoading[slotKey];
+      render();
+    }
+  }
 
   function getAllItems() {
     const merged = [...(window.SEED_STUDY_ITEMS || []), ...(state.bundle.customItems || [])];
@@ -1058,19 +1193,27 @@
       stats: getWeekStats(w, profile, allItems),
     }));
 
-    // 총진도율 = 전체 주차별 진도율 평균
+    // 총진도율 = 완료 + 재암기 포함 (주차별 평균) 및 완료 / 재암기 분리 비율
+    const len = weekStatsList.length || 1;
+    const avgMastered = weekStatsList.length
+      ? Math.round(weekStatsList.reduce((acc, item) => acc + item.stats.masteredPercent, 0) / len)
+      : 0;
+    const avgReview = weekStatsList.length
+      ? Math.round(weekStatsList.reduce((acc, item) => acc + item.stats.reviewPercent, 0) / len)
+      : 0;
     const avgProgress = weekStatsList.length
-      ? Math.round(
-          weekStatsList.reduce((acc, item) => acc + item.stats.percent, 0) /
-            weekStatsList.length
-        )
+      ? Math.min(100, Math.round(weekStatsList.reduce((acc, item) => acc + item.stats.percent, 0) / len))
       : 0;
 
-    const currentEntry =
-      weekStatsList.find((x) => x.week.weekNum === currentWeekNum) || weekStatsList[0];
+    const isWeekDone = (x) => x.stats.isWeekCompleted || x.stats.masteredPercent === 100;
+    const focusEntry =
+      weekStatsList.find((x) => !isWeekDone(x)) ||
+      weekStatsList[weekStatsList.length - 1] ||
+      weekStatsList[0];
     const dDay = getDDay(profile.endDate);
     const dDayText = dDay > 0 ? `D-${dDay}` : dDay === 0 ? 'D-DAY' : `D+${Math.abs(dDay)}`;
-    const completedWeeksCount = weekStatsList.filter((x) => x.stats.isWeekCompleted).length;
+    const completedWeeksCount = weekStatsList.filter((x) => isWeekDone(x)).length;
+    const scheduleHint = getSchedulePreviewText(getTestWeekday(profile));
 
     return `
       <div class="space-y-5 pb-10">
@@ -1094,7 +1237,7 @@
           </div>
         </header>
 
-        <!-- Hero Card: 총 진도율(주차 평균) + 바로 학습 CTA -->
+        <!-- Hero Card: 총 진도율(완료+재암기 분리 표시) + 바로 학습 CTA -->
         <section class="rounded-3xl border border-hotel-gold/35 bg-white p-5 shadow-card">
           <div class="flex items-center justify-between">
             <span class="rounded-full bg-hotel-gold-soft px-2.5 py-1 text-[11px] font-bold text-hotel-gold">${dDayText} · 총 ${totalWeeks}주 과정</span>
@@ -1103,8 +1246,8 @@
 
           <div class="mt-4 flex items-end justify-between">
             <div>
-              <p class="text-xs font-semibold text-hotel-muted">전체 총 진도율 (주차 평균)</p>
-              <p class="mt-1 text-sm font-medium text-hotel-navy">
+              <p class="text-xs font-semibold text-hotel-muted">전체 총 진도율 (완료+재암기)</p>
+              <p class="mt-1 text-[13px] font-medium text-hotel-navy">
                 일일 목표 · 단어 ${profile.goalWordCount}개 / 문장 ${profile.goalSentenceCount}개
               </p>
             </div>
@@ -1113,13 +1256,20 @@
             </p>
           </div>
 
-          <div class="mt-3.5 h-2.5 w-full overflow-hidden rounded-full bg-hotel-surface">
-            <div class="h-full rounded-full bg-hotel-navy transition-all duration-500" style="width:${avgProgress}%"></div>
+          <div class="mt-3.5">
+            ${renderSplitProgressBar(avgMastered, avgReview, 'h-2.5')}
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-1 text-[11px]">
+              <div class="flex items-center gap-3">
+                <span class="inline-flex items-center gap-1 font-semibold text-status-done-text"><span class="h-2 w-2 rounded-full bg-status-done-text"></span>완료 ${avgMastered}%</span>
+                <span class="inline-flex items-center gap-1 font-semibold text-status-todo-text"><span class="h-2 w-2 rounded-full bg-status-todo-text"></span>재암기 ${avgReview}%</span>
+              </div>
+              <span class="text-[10px] text-hotel-muted">${esc(scheduleHint)}</span>
+            </div>
           </div>
 
-          <button type="button" data-open-week="${currentEntry.week.weekNum}"
-            class="mt-5 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white shadow-soft active:scale-[0.99]">
-            ${currentEntry.week.weekNum}주차 학습 이어하기 (${currentEntry.stats.percent}%)
+          <button type="button" data-open-week="${focusEntry.week.weekNum}"
+            class="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-3.5 text-sm font-semibold text-white shadow-soft active:scale-[0.99]">
+            ${focusEntry.week.weekNum}주차 학습 이어하기 (${focusEntry.stats.percent}%)
             <i data-lucide="arrow-right" class="h-4 w-4 text-hotel-gold"></i>
           </button>
         </section>
@@ -1149,10 +1299,11 @@
           <div class="space-y-2.5">
             ${weekStatsList
               .map(({ week, stats }) => {
-                const isGreen = stats.isWeekCompleted || stats.percent === 100;
+                const isGreen = stats.isWeekCompleted || stats.masteredPercent === 100;
+                const isFocusWeek = focusEntry && focusEntry.week.weekNum === week.weekNum;
                 const cardClass = isGreen
                   ? 'border-status-done-border bg-status-done-bg/70'
-                  : week.isCurrent
+                  : isFocusWeek
                     ? 'border-hotel-gold bg-white shadow-card'
                     : 'border-hotel-line bg-white shadow-soft';
                 const badgeClass = isGreen
@@ -1161,24 +1312,26 @@
                 const badgeLabel = isGreen ? '완료' : '진행중';
 
                 return `
-                  <button type="button" data-open-week="${week.weekNum}"
+                  <button type="button" data-open-week="${week.weekNum}" ${isFocusWeek ? 'data-focus-week="true"' : ''}
                     class="w-full rounded-2xl border p-4 text-left transition active:scale-[0.99] ${cardClass}">
                     <div class="flex items-center justify-between">
                       <div class="flex items-center gap-1.5 flex-wrap">
                         <span class="font-serif-brand text-lg font-bold ${isGreen ? 'text-status-done-text' : 'text-hotel-navy'}">${week.weekNum}주차</span>
                         <span class="text-[11px] text-hotel-muted">${formatShortDate(week.startDate)} ~ ${formatShortDate(week.endDate)}</span>
-                        ${week.isCurrent && !isGreen ? '<span class="rounded-full bg-hotel-gold-soft px-2 py-0.5 text-[10px] font-bold text-hotel-gold">이번 주</span>' : ''}
+                        ${isFocusWeek && !isGreen ? '<span class="rounded-full bg-hotel-gold-soft px-2 py-0.5 text-[10px] font-bold text-hotel-gold">진행할 주차</span>' : ''}
                         ${week.isCustomTheme ? '<span class="rounded-full bg-hotel-navy-soft px-2 py-0.5 text-[10px] font-bold text-hotel-navy">맞춤 테마</span>' : ''}
                       </div>
                       <span class="rounded-full px-2.5 py-0.5 text-[10px] font-bold ${badgeClass}">${badgeLabel}</span>
                     </div>
 
-                    <!-- Mini Progress Bar -->
+                    <!-- Split Mini Progress Bar (완료 + 재암기) -->
                     <div class="mt-3 flex items-center gap-2.5">
-                      <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-white/90">
-                        <div class="h-full rounded-full ${isGreen ? 'bg-status-done-text' : 'bg-hotel-gold'}" style="width:${stats.percent}%"></div>
-                      </div>
+                      <div class="flex-1">${renderSplitProgressBar(stats.masteredPercent, stats.reviewPercent, 'h-1.5')}</div>
                       <span class="text-xs font-bold ${isGreen ? 'text-status-done-text' : 'text-hotel-navy'}">${stats.percent}%</span>
+                    </div>
+                    <div class="mt-1 flex items-center gap-2.5 text-[10px]">
+                      <span class="font-semibold text-status-done-text">완료 ${stats.masteredPercent}%</span>
+                      <span class="font-semibold text-status-todo-text">재암기 ${stats.reviewPercent}%</span>
                     </div>
 
                     <!-- Day Dots + Test Score -->
@@ -1191,14 +1344,14 @@
                             ds.isDone
                               ? 'bg-status-done-bg text-status-done-text border border-status-done-border'
                               : 'bg-status-todo-bg text-status-todo-text border border-status-todo-border'
-                          }">${esc(week.days[i].shortTheme.slice(0, 2))}</span>`
+                          }">${esc(week.days[i].weekday)}</span>`
                           )
                           .join('')}
                       </div>
                       ${
                         stats.testRecord
-                          ? `<span class="font-semibold text-status-done-text">테스트 ${stats.testRecord.scorePercent}%</span>`
-                          : `<span class="text-hotel-muted">테스트 미응시</span>`
+                          ? `<span class="font-semibold text-status-done-text">${week.testDay.weekday} 테스트 ${stats.testRecord.scorePercent}%</span>`
+                          : `<span class="text-hotel-muted">${week.testDay.weekday} 테스트 예정</span>`
                       }
                     </div>
                   </button>`;
@@ -1216,149 +1369,462 @@
     const { weeks } = buildWeeks(profile);
     const weekObj = weeks.find((w) => w.weekNum === state.activeWeekNum) || weeks[0];
     const stats = getWeekStats(weekObj, profile, allItems);
-    const currentDayObj = weekObj.days[state.activeSlotIndex] || weekObj.days[0];
-    const group = getItemsForWeekSlot(weekObj.weekNum, currentDayObj.slotIndex, profile, allItems);
-    const reviewInDayCount = group.all.filter((i) => i.status === 'review').length;
-    const list = state.studyOnlyReview
-      ? group.all.filter((i) => i.status === 'review')
-      : group.all;
-
-    let contentHtml = '';
-    if (list.length === 0 && state.studyOnlyReview) {
-      contentHtml = `
-        <div class="rounded-3xl border border-status-done-border bg-status-done-bg/50 p-6 text-center">
-          <p class="text-sm font-bold text-status-done-text">재암기 항목이 없습니다</p>
-          <p class="mt-1 text-xs text-hotel-muted">이 날의 헷갈리는 표현을 모두 정리하셨어요.</p>
-          <button type="button" data-study-filter="all" class="mt-3.5 rounded-xl bg-hotel-navy px-4 py-2 text-xs font-semibold text-white">전체 항목 보기</button>
-        </div>`;
-    } else if (state.studyMode === 'list') {
-      contentHtml = `
-        <div class="space-y-2">
-          ${list
-            .map((item) => {
-              const isOpen = state.studyExpandedId === item.id;
-              const isDone = item.status === 'mastered';
-              const isReview = item.status === 'review';
-              const typeBadge =
-                item.type === 'word'
-                  ? 'bg-hotel-navy-soft text-hotel-navy'
-                  : item.type === 'sentence'
-                    ? 'bg-hotel-gold-soft text-hotel-gold'
-                    : 'bg-hotel-rose-soft text-hotel-rose';
-              const typeLabel =
-                item.type === 'word' ? '단어' : item.type === 'sentence' ? '예문' : '슬랭';
-
-              return `
-                <div class="rounded-2xl border px-3.5 py-3 transition ${
-                  isDone
-                    ? 'border-status-done-border bg-status-done-bg/50'
-                    : isReview
-                      ? 'border-status-todo-border bg-status-todo-bg/50'
-                      : 'border-hotel-line bg-white'
-                }">
-                  <div class="flex items-center justify-between gap-2.5">
-                    <!-- Left: Text Content -->
-                    <button type="button" data-expand="${esc(item.id)}" class="min-w-0 flex-1 text-left">
-                      <div class="flex items-center gap-1.5">
-                        <span class="rounded px-1.5 py-0.5 text-[10px] font-bold ${typeBadge}">${typeLabel}</span>
-                        <span data-speak="${esc(item.english)}" class="inline-flex items-center text-hotel-gold p-0.5" title="발음 듣기">
-                          <i data-lucide="volume-2" class="h-3.5 w-3.5"></i>
-                        </span>
-                      </div>
-                      <p class="mt-1 text-[14px] font-semibold leading-snug text-hotel-navy">${esc(item.english)}</p>
-                      <p class="mt-0.5 text-xs text-hotel-muted">${esc(item.korean)}</p>
-                    </button>
-
-                    <!-- Right: Compact 2-State Buttons (완료 연초록 / 재암기 연빨강) -->
-                    <div class="flex shrink-0 items-center gap-1.5">
-                      <button type="button" data-set-status="${esc(item.id)}" data-val="mastered"
-                        class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
-                          isDone
-                            ? 'border-status-done-text bg-status-done-text text-white'
-                            : 'border-status-done-border bg-status-done-bg text-status-done-text'
-                        }">
-                        완료
-                      </button>
-                      <button type="button" data-set-status="${esc(item.id)}" data-val="review"
-                        class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
-                          isReview
-                            ? 'border-status-todo-text bg-status-todo-text text-white'
-                            : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'
-                        }">
-                        재암기
-                      </button>
-                    </div>
-                  </div>
-
-                  ${
-                    isOpen
-                      ? `<div class="mt-2.5 rounded-xl bg-white/85 px-3 py-2 text-[11px] leading-relaxed border border-hotel-line/60">
-                          <p class="font-semibold text-hotel-navy">${esc(item.meta)}</p>
-                          <p class="mt-0.5 text-hotel-muted">${esc(item.tip)}</p>
-                        </div>`
-                      : ''
-                  }
-                </div>`;
-            })
-            .join('')}
-        </div>`;
-    } else if (list.length > 0) {
-      const idx = Math.min(state.fcIndex, list.length - 1);
-      const card = list[idx];
-      const isDone = card.status === 'mastered';
-      const isReview = card.status === 'review';
-      contentHtml = `
-        <div class="space-y-3">
-          <div class="flex items-center justify-between text-xs">
-            <span class="font-semibold text-hotel-navy">${idx + 1} / ${list.length}</span>
-            <button type="button" data-action="fc-toggle-hide" class="rounded-full border border-hotel-line bg-white px-3 py-1 text-[11px] font-semibold text-hotel-navy">
-              ${state.fcHide === 'korean' ? '뜻 가리기 중' : '영어 가리기 중'}
-            </button>
-          </div>
-          <div data-action="fc-flip" class="flex min-h-[250px] cursor-pointer flex-col justify-between rounded-3xl border border-hotel-gold/40 bg-white p-5 shadow-card">
-            <div class="flex items-center justify-between">
-              <span class="rounded-full bg-hotel-navy-soft px-2.5 py-0.5 text-[11px] font-bold text-hotel-navy">
-                ${card.type === 'word' ? '단어' : card.type === 'sentence' ? '예문' : '슬랭'}
-              </span>
-              <button type="button" data-speak="${esc(card.english)}" class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-3 py-1 text-xs font-semibold text-hotel-navy">
-                <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
-              </button>
-            </div>
-            <div class="my-5 text-center">
-              ${
-                state.fcHide === 'korean'
-                  ? `<p class="text-xl font-bold text-hotel-navy">${esc(card.english)}</p>
-                     ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-sm font-semibold text-hotel-navy">${esc(card.korean)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 뜻 확인하기</p>`}`
-                  : `<p class="text-lg font-bold text-hotel-navy">${esc(card.korean)}</p>
-                     ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-base font-bold text-hotel-navy">${esc(card.english)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 영어 정답 확인</p>`}`
-              }
-            </div>
-            <div class="grid grid-cols-2 gap-2">
-              <button type="button" data-set-status="${esc(card.id)}" data-val="mastered" class="rounded-xl border py-2.5 text-xs font-bold ${isDone ? 'border-status-done-text bg-status-done-text text-white' : 'border-status-done-border bg-status-done-bg text-status-done-text'}">완료</button>
-              <button type="button" data-set-status="${esc(card.id)}" data-val="review" class="rounded-xl border py-2.5 text-xs font-bold ${isReview ? 'border-status-todo-text bg-status-todo-text text-white' : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'}">재암기</button>
-            </div>
-          </div>
-          <div class="flex gap-2.5">
-            <button type="button" data-action="fc-prev" ${idx === 0 ? 'disabled' : ''} class="flex-1 rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy disabled:opacity-40">이전</button>
-            <button type="button" data-action="fc-next" ${idx >= list.length - 1 ? 'disabled' : ''} class="flex-1 rounded-2xl bg-hotel-navy py-3 text-xs font-semibold text-white disabled:opacity-40">다음</button>
-          </div>
-        </div>`;
-    }
-
+    const isTestTab = state.activeSlotIndex === 5;
+    const isReviewTab = state.activeSlotIndex === 6;
     const wrongCount = stats.testRecord
       ? stats.testRecord.answers.filter((a) => a.result === 'X').length
       : 0;
 
+    let bodyHtml = '';
+
+    if (isTestTab) {
+      const rec = stats.testRecord;
+      const okCnt = rec ? rec.answers.filter((a) => a.result === 'O').length : 0;
+      const ngCnt = rec ? rec.answers.filter((a) => a.result === 'X').length : 0;
+      bodyHtml = `
+        <section class="rounded-3xl border border-hotel-gold/40 bg-white p-5 shadow-card space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <span class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-2.5 py-0.5 text-[11px] font-bold text-hotel-gold">${weekObj.testDay.weekday}요일 · ${formatShortDate(weekObj.testDay.date)}</span>
+              <h2 class="mt-1.5 font-serif-brand text-xl font-bold text-hotel-navy">${weekObj.weekNum}주차 주간 테스트</h2>
+            </div>
+            <span class="flex h-11 w-11 items-center justify-center rounded-2xl bg-hotel-navy text-hotel-gold">
+              <i data-lucide="clipboard-check" class="h-5 w-5"></i>
+            </span>
+          </div>
+
+          <div class="rounded-2xl bg-hotel-surface p-3.5 text-xs text-hotel-muted space-y-1">
+            <p class="font-semibold text-hotel-navy">출제 구성 · 단어 12개 + 예문 빈칸 3개 + 슬랭 1~2개</p>
+            <p>이번 주에 <b>재암기</b>로 표시한 표현이 최우선으로 출제됩니다.</p>
+            <p class="pt-1 text-[11px]">현재 주차 진도: <span class="font-bold text-status-done-text">완료 ${stats.masteredPercent}%</span> · <span class="font-bold text-status-todo-text">재암기 ${stats.reviewPercent}%</span> (총 ${stats.percent}%)</p>
+          </div>
+
+          ${
+            rec
+              ? `<div class="rounded-2xl border border-status-done-border bg-status-done-bg/60 p-4">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold text-status-done-text">최근 테스트 점수</span>
+                    <span class="font-serif-brand text-2xl font-bold text-hotel-navy">${rec.scorePercent}%</span>
+                  </div>
+                  <p class="mt-1 text-[11px] text-hotel-muted">정답 ${okCnt}개 · 오답 ${ngCnt}개</p>
+                </div>`
+              : ''
+          }
+
+          <div class="space-y-2">
+            <button type="button" data-start-test="${weekObj.weekNum}"
+              class="flex w-full items-center justify-center gap-2 rounded-2xl bg-hotel-navy py-4 text-sm font-semibold text-white shadow-soft active:scale-[0.99]">
+              <i data-lucide="play" class="h-4 w-4 text-hotel-gold"></i>
+              ${rec ? '주간 테스트 다시 보기' : '주간 테스트 시작하기'}
+            </button>
+            ${
+              rec
+                ? `<button type="button" data-slot="6"
+                    class="flex w-full items-center justify-center gap-2 rounded-2xl border border-status-done-border bg-status-done-bg py-3 text-xs font-bold text-status-done-text active:scale-[0.99]">
+                    <i data-lucide="pen-tool" class="h-4 w-4"></i>
+                    ${weekObj.reviewDay.weekday}요일 오답노트 작성하러 가기 ${wrongCount > 0 ? `(오답 ${wrongCount}개)` : '(만점!)'}
+                  </button>`
+                : ''
+            }
+          </div>
+        </section>`;
+    } else if (isReviewTab) {
+      const wkCode = weekObj.weekCode;
+      const rec = stats.testRecord;
+      const wrong = rec ? (rec.answers || []).filter((a) => a.result === 'X') : [];
+      const lines = getMondayOutputsForWeek(wkCode);
+      const weekReviewItems = [];
+      for (let s = 0; s < 5; s++) {
+        const g = getItemsForWeekSlot(weekObj.weekNum, s, profile, allItems);
+        weekReviewItems.push(...g.all.filter((i) => i.status === 'review'));
+      }
+
+      bodyHtml = `
+        <div class="space-y-5">
+          <div class="flex items-center justify-between rounded-2xl bg-hotel-surface px-4 py-3">
+            <div>
+              <p class="text-xs font-bold text-hotel-navy">${weekObj.reviewDay.weekday}요일 오답노트 · ${formatShortDate(weekObj.reviewDay.date)}</p>
+              <p class="text-[11px] text-hotel-muted">${weekObj.testDay.weekday}요일 테스트 오답 복습 및 3줄 영작</p>
+            </div>
+            ${rec ? `<span class="rounded-full bg-status-done-bg px-2.5 py-1 text-[11px] font-bold text-status-done-text">테스트 ${rec.scorePercent}%</span>` : `<button type="button" data-slot="5" class="rounded-full bg-hotel-navy px-3 py-1.5 text-[11px] font-semibold text-white">${weekObj.testDay.weekday} 테스트 먼저 보기</button>`}
+          </div>
+
+          ${
+            !rec
+              ? `<div class="rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft/45 p-4 text-center">
+                  <p class="text-xs font-bold text-hotel-navy">아직 ${weekObj.testDay.weekday}요일 주간 테스트를 보지 않았어요</p>
+                  <p class="mt-1 text-[11px] text-hotel-muted">테스트를 완료하면 틀린 단어와 문장이 여기에 자동으로 정리됩니다.</p>
+                  <button type="button" data-slot="5" class="mt-3 rounded-xl bg-hotel-navy px-4 py-2 text-xs font-semibold text-white">${weekObj.testDay.weekday}요일 테스트 보러가기</button>
+                </div>`
+              : `<section class="space-y-2.5">
+                  <div class="flex items-center justify-between">
+                    <h2 class="text-sm font-bold text-hotel-navy">① ${weekObj.testDay.weekday}요일 테스트 오답 (${wrong.length}개)</h2>
+                    <button type="button" data-action="review-toggle-en" class="rounded-full border border-hotel-line bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">
+                      ${state.reviewHideEn ? '영어 가림' : '정답 공개'}
+                    </button>
+                  </div>
+                  ${
+                    wrong.length === 0
+                      ? `<div class="rounded-2xl border border-status-done-border bg-status-done-bg/60 p-4 text-center text-xs font-semibold text-status-done-text">오답이 없습니다! 완벽하게 통과했어요.</div>`
+                      : wrong
+                          .map(
+                            (a) => `
+                          <div class="flex items-center justify-between gap-2 rounded-2xl border border-hotel-line bg-white p-3.5 shadow-soft">
+                            <div class="min-w-0 flex-1">
+                              <p class="text-xs font-semibold text-hotel-navy">${esc(a.korean || '')}</p>
+                              ${!state.reviewHideEn ? `<p class="mt-0.5 text-sm font-bold text-hotel-gold">${esc(a.english || '')}</p>` : ''}
+                            </div>
+                            <div class="flex shrink-0 items-center gap-1.5">
+                              <button type="button" data-speak="${esc(a.english || '')}" class="rounded-full bg-hotel-surface p-2 text-hotel-gold"><i data-lucide="volume-2" class="h-3.5 w-3.5"></i></button>
+                              <button type="button" data-retry-resolve="${esc(a.itemId)}" class="rounded-xl border px-2.5 py-1.5 text-[11px] font-bold ${a.mondayRetryResult === 'resolved' ? 'border-status-done-text bg-status-done-text text-white' : 'border-status-done-border bg-status-done-bg text-status-done-text'}">해결</button>
+                            </div>
+                          </div>`
+                          )
+                          .join('')
+                  }
+                </section>`
+          }
+
+          <section class="space-y-3">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-bold text-hotel-navy">② 내 문장 3줄 영작 노트</h2>
+              <span class="text-[11px] text-hotel-muted">자동 저장</span>
+            </div>
+            ${
+              wrong.length
+                ? `<div class="rounded-2xl border border-hotel-line bg-hotel-surface p-3">
+                    <p class="mb-2 text-[11px] text-hotel-muted">오답 단어 탭 시 Line 0${state.reviewActiveLine} 활용 단어에 추가:</p>
+                    <div class="flex flex-wrap gap-1.5">
+                      ${wrong.map((a) => `<button type="button" data-chip-word="${esc(a.english || '')}" class="rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy">+ ${esc(a.english || '')}</button>`).join('')}
+                    </div>
+                  </div>`
+                : ''
+            }
+            ${lines
+              .map(
+                (line) => `
+              <div class="rounded-2xl border ${state.reviewActiveLine === line.lineNo ? 'border-hotel-gold' : 'border-hotel-line'} bg-white p-4 shadow-soft">
+                <div class="mb-2 flex items-center justify-between">
+                  <span class="font-serif-brand text-sm font-bold text-hotel-navy">Line 0${line.lineNo}</span>
+                  <button type="button" data-line-done="${line.lineNo}" class="rounded-full px-2.5 py-1 text-[11px] font-bold ${line.completed ? 'bg-status-done-text text-white' : 'bg-hotel-surface text-hotel-muted'}">${line.completed ? '완료됨' : '완료 체크'}</button>
+                </div>
+                <div class="space-y-2">
+                  <input data-line-field="usedWords" data-line-no="${line.lineNo}" type="text" placeholder="활용한 단어" value="${esc(line.usedWords)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
+                  <textarea data-line-field="englishSentence" data-line-no="${line.lineNo}" rows="2" placeholder="내가 쓴 실전 영어 문장" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs font-medium text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white">${esc(line.englishSentence)}</textarea>
+                  <input data-line-field="koreanMeaning" data-line-no="${line.lineNo}" type="text" placeholder="한글 의미 · 상황" value="${esc(line.koreanMeaning)}" class="w-full rounded-xl border border-hotel-line bg-hotel-surface px-3 py-2 text-xs outline-none focus:border-hotel-gold focus:bg-white" />
+                </div>
+              </div>`
+              )
+              .join('')}
+          </section>
+
+          ${
+            weekReviewItems.length > 0
+              ? `<section class="space-y-2">
+                  <h2 class="text-sm font-bold text-hotel-navy">③ 이번 주 재암기 (${weekReviewItems.length}개)</h2>
+                  ${weekReviewItems
+                    .map(
+                      (it) => `<div class="flex items-center justify-between gap-2 rounded-2xl border border-status-todo-border bg-status-todo-bg/40 p-3.5">
+                        <div class="min-w-0 flex-1">
+                          <p class="text-sm font-semibold text-hotel-navy">${esc(it.english)}</p>
+                          <p class="text-xs text-hotel-muted">${esc(it.korean)}</p>
+                        </div>
+                        <button type="button" data-set-status="${esc(it.id)}" data-val="mastered" class="shrink-0 rounded-xl bg-status-done-text px-3 py-1.5 text-[11px] font-bold text-white">완료</button>
+                      </div>`
+                    )
+                    .join('')}
+                </section>`
+              : ''
+          }
+        </div>`;
+    } else {
+      const currentDayObj = weekObj.days[state.activeSlotIndex] || weekObj.days[0];
+      const group = getItemsForWeekSlot(weekObj.weekNum, currentDayObj.slotIndex, profile, allItems);
+      const reviewInDayCount = group.all.filter((i) => i.status === 'review').length;
+      const list = state.studyOnlyReview
+        ? group.all.filter((i) => i.status === 'review')
+        : group.all;
+      const slotKey = `${weekObj.weekCode}-S${currentDayObj.slotIndex}`;
+      const practiceDraft = state.practiceDrafts[slotKey] || '';
+      const practiceKoDraft = state.practiceKoDrafts[slotKey] || '';
+      const practiceResult = state.practiceResults[slotKey] || null;
+      const practiceBusy = Boolean(state.practiceLoading[slotKey]);
+      const practiceErr = state.practiceErrors[slotKey] || '';
+
+      let contentHtml = '';
+      if (list.length === 0 && state.studyOnlyReview) {
+        contentHtml = `
+          <div class="rounded-3xl border border-status-done-border bg-status-done-bg/50 p-6 text-center">
+            <p class="text-sm font-bold text-status-done-text">재암기 항목이 없습니다</p>
+            <p class="mt-1 text-xs text-hotel-muted">이 날의 헷갈리는 표현을 모두 정리하셨어요.</p>
+            <button type="button" data-study-filter="all" class="mt-3.5 rounded-xl bg-hotel-navy px-4 py-2 text-xs font-semibold text-white">전체 항목 보기</button>
+          </div>`;
+      } else if (state.studyMode === 'list') {
+        contentHtml = `
+          <div class="space-y-2">
+            ${list
+              .map((item) => {
+                const isOpen = state.studyExpandedId === item.id;
+                const isDone = item.status === 'mastered';
+                const isReview = item.status === 'review';
+                const isItemRevealed = Boolean(state.studyRevealedMap && state.studyRevealedMap[item.id]);
+                const hideEn = state.studyListHide === 'english' && !isItemRevealed;
+                const hideKo = state.studyListHide === 'korean' && !isItemRevealed;
+                const typeBadge =
+                  item.type === 'word'
+                    ? 'bg-hotel-navy-soft text-hotel-navy'
+                    : item.type === 'sentence'
+                      ? 'bg-hotel-gold-soft text-hotel-gold'
+                      : 'bg-hotel-rose-soft text-hotel-rose';
+                const typeLabel =
+                  item.type === 'word' ? '단어' : item.type === 'sentence' ? '예문' : '슬랭';
+
+                return `
+                  <div class="rounded-2xl border px-3.5 py-3 transition ${
+                    isDone
+                      ? 'border-status-done-border bg-status-done-bg/50'
+                      : isReview
+                        ? 'border-status-todo-border bg-status-todo-bg/50'
+                        : 'border-hotel-line bg-white'
+                  }">
+                    <div class="flex items-center justify-between gap-2.5">
+                      <button type="button" data-expand="${esc(item.id)}" class="min-w-0 flex-1 text-left">
+                        <div class="flex items-center gap-1.5">
+                          <span class="rounded px-1.5 py-0.5 text-[10px] font-bold ${typeBadge}">${typeLabel}</span>
+                          <span data-speak="${esc(item.english)}" class="inline-flex items-center text-hotel-gold p-0.5" title="발음 듣기">
+                            <i data-lucide="volume-2" class="h-3.5 w-3.5"></i>
+                          </span>
+                        </div>
+                        ${
+                          hideEn
+                            ? `<p class="mt-1 inline-block rounded-lg bg-hotel-surface px-2.5 py-1 text-xs font-semibold text-hotel-muted">영어 가림 · 탭하여 확인</p>`
+                            : `<p class="mt-1 text-[14px] font-semibold leading-snug text-hotel-navy">${esc(item.english)}</p>`
+                        }
+                        ${
+                          hideKo
+                            ? `<p class="mt-1 inline-block rounded-lg bg-hotel-surface px-2.5 py-0.5 text-[11px] font-medium text-hotel-muted">뜻 가림 · 탭하여 확인</p>`
+                            : `<p class="mt-0.5 text-xs text-hotel-muted">${esc(item.korean)}</p>`
+                        }
+                      </button>
+
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <button type="button" data-set-status="${esc(item.id)}" data-val="mastered"
+                          class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
+                            isDone
+                              ? 'border-status-done-text bg-status-done-text text-white'
+                              : 'border-status-done-border bg-status-done-bg text-status-done-text'
+                          }">
+                          완료
+                        </button>
+                        <button type="button" data-set-status="${esc(item.id)}" data-val="review"
+                          class="rounded-xl border px-2.5 py-2 text-[11px] font-bold transition active:scale-95 ${
+                            isReview
+                              ? 'border-status-todo-text bg-status-todo-text text-white'
+                              : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'
+                          }">
+                          재암기
+                        </button>
+                      </div>
+                    </div>
+
+                    ${
+                      isOpen
+                        ? `<div class="mt-2.5 rounded-xl bg-white/85 px-3 py-2 text-[11px] leading-relaxed border border-hotel-line/60">
+                            <p class="font-semibold text-hotel-navy">${esc(item.meta)}</p>
+                            <p class="mt-0.5 text-hotel-muted">${esc(item.tip)}</p>
+                          </div>`
+                        : ''
+                    }
+                  </div>`;
+              })
+              .join('')}
+          </div>`;
+      } else if (list.length > 0) {
+        const idx = Math.min(state.fcIndex, list.length - 1);
+        const card = list[idx];
+        const isDone = card.status === 'mastered';
+        const isReview = card.status === 'review';
+        contentHtml = `
+          <div class="space-y-3">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-semibold text-hotel-navy">${idx + 1} / ${list.length}</span>
+              <button type="button" data-action="fc-toggle-hide" class="rounded-full border border-hotel-line bg-white px-3 py-1 text-[11px] font-semibold text-hotel-navy">
+                ${state.fcHide === 'korean' ? '뜻 가리기 중' : '영어 가리기 중'}
+              </button>
+            </div>
+            <div data-action="fc-flip" class="flex min-h-[250px] cursor-pointer flex-col justify-between rounded-3xl border border-hotel-gold/40 bg-white p-5 shadow-card">
+              <div class="flex items-center justify-between">
+                <span class="rounded-full bg-hotel-navy-soft px-2.5 py-0.5 text-[11px] font-bold text-hotel-navy">
+                  ${card.type === 'word' ? '단어' : card.type === 'sentence' ? '예문' : '슬랭'}
+                </span>
+                <button type="button" data-speak="${esc(card.english)}" class="inline-flex items-center gap-1 rounded-full bg-hotel-gold-soft px-3 py-1 text-xs font-semibold text-hotel-navy">
+                  <i data-lucide="volume-2" class="h-3.5 w-3.5 text-hotel-gold"></i> 듣기
+                </button>
+              </div>
+              <div class="my-5 text-center">
+                ${
+                  state.fcHide === 'korean'
+                    ? `<p class="text-xl font-bold text-hotel-navy">${esc(card.english)}</p>
+                       ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-sm font-semibold text-hotel-navy">${esc(card.korean)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 뜻 확인하기</p>`}`
+                    : `<p class="text-lg font-bold text-hotel-navy">${esc(card.korean)}</p>
+                       ${state.fcRevealed ? `<div class="mt-4 rounded-2xl bg-hotel-surface p-3.5 text-left"><p class="text-base font-bold text-hotel-navy">${esc(card.english)}</p><p class="mt-1 text-xs text-hotel-muted">${esc(card.tip)}</p></div>` : `<p class="mt-5 text-xs font-medium text-hotel-gold">탭해서 영어 정답 확인</p>`}`
+                }
+              </div>
+              <div class="grid grid-cols-2 gap-2">
+                <button type="button" data-set-status="${esc(card.id)}" data-val="mastered" class="rounded-xl border py-2.5 text-xs font-bold ${isDone ? 'border-status-done-text bg-status-done-text text-white' : 'border-status-done-border bg-status-done-bg text-status-done-text'}">완료</button>
+                <button type="button" data-set-status="${esc(card.id)}" data-val="review" class="rounded-xl border py-2.5 text-xs font-bold ${isReview ? 'border-status-todo-text bg-status-todo-text text-white' : 'border-status-todo-border bg-status-todo-bg text-status-todo-text'}">재암기</button>
+              </div>
+            </div>
+            <div class="flex gap-2.5">
+              <button type="button" data-action="fc-prev" ${idx === 0 ? 'disabled' : ''} class="flex-1 rounded-2xl border border-hotel-line bg-white py-3 text-xs font-semibold text-hotel-navy disabled:opacity-40">이전</button>
+              <button type="button" data-action="fc-next" ${idx >= list.length - 1 ? 'disabled' : ''} class="flex-1 rounded-2xl bg-hotel-navy py-3 text-xs font-semibold text-white disabled:opacity-40">다음</button>
+            </div>
+          </div>`;
+      }
+
+      const currentPoolKey = `${weekObj.weekCode}::${currentDayObj.fullTheme}`;
+      const poolBanner = state.loadingPoolKeys[currentPoolKey]
+        ? `<div class="flex items-center gap-2.5 rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft/50 px-3.5 py-2.5 text-xs text-hotel-navy">
+            <i data-lucide="sparkles" class="h-4 w-4 shrink-0 animate-pulse text-hotel-gold"></i>
+            <span>AI가 ${weekObj.weekNum}주차 '${esc(currentDayObj.shortTheme)}' 새 표현을 준비하고 있어요...</span>
+          </div>`
+        : sb && state.failedPoolKeys[currentPoolKey] && !(state.sharedPoolCache[currentPoolKey] && state.sharedPoolCache[currentPoolKey].length)
+          ? `<div class="flex items-center justify-between gap-2 rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2 text-[11px] text-hotel-muted">
+              <span>기본 커리큘럼으로 표시 중입니다.</span>
+              <button type="button" data-action="retry-pool" data-pool-week="${esc(weekObj.weekCode)}" data-pool-theme="${esc(currentDayObj.fullTheme)}" class="shrink-0 font-semibold text-hotel-navy underline">AI 새 표현 불러오기</button>
+            </div>`
+          : '';
+
+      bodyHtml = `
+        <div class="flex items-center justify-between gap-2 rounded-2xl bg-hotel-surface px-3.5 py-2.5 text-xs">
+          <div class="min-w-0 flex-1">
+            <p class="truncate font-semibold text-hotel-navy">${esc(currentDayObj.fullTheme)}</p>
+            <p class="text-[10px] font-medium text-hotel-muted">단어 ${group.words.length} · 예문 ${group.sentences.length} · 슬랭 ${group.slangs.length}</p>
+          </div>
+          <button type="button" data-action="open-week-theme"
+            class="inline-flex shrink-0 items-center gap-1 rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-hotel-navy shadow-sm active:scale-95">
+            <i data-lucide="sliders-horizontal" class="h-3 w-3 text-hotel-gold"></i>
+            ${weekObj.isCustomTheme ? '맞춤 테마' : '이 주 테마'}
+          </button>
+        </div>
+
+        ${poolBanner}
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-1.5">
+            <button type="button" data-study-filter="all"
+              class="rounded-full px-3 py-1.5 text-xs font-semibold transition ${!state.studyOnlyReview ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-white text-hotel-muted'}">
+              전체 (${group.all.length})
+            </button>
+            <button type="button" data-study-filter="review"
+              class="rounded-full px-3 py-1.5 text-xs font-bold transition ${state.studyOnlyReview ? 'bg-status-todo-text text-white' : 'border border-status-todo-border bg-status-todo-bg text-status-todo-text'}">
+              재암기 (${reviewInDayCount})
+            </button>
+          </div>
+
+          ${
+            state.studyMode === 'list'
+              ? `<div class="inline-flex items-center rounded-full border border-hotel-line bg-hotel-surface p-0.5 text-[11px] font-semibold">
+                  <button type="button" data-list-hide="none" class="rounded-full px-2.5 py-1 transition ${state.studyListHide === 'none' ? 'bg-white text-hotel-navy shadow-sm' : 'text-hotel-muted'}">모두</button>
+                  <button type="button" data-list-hide="english" class="rounded-full px-2.5 py-1 transition ${state.studyListHide === 'english' ? 'bg-hotel-navy text-white shadow-sm' : 'text-hotel-muted'}">영어 가림</button>
+                  <button type="button" data-list-hide="korean" class="rounded-full px-2.5 py-1 transition ${state.studyListHide === 'korean' ? 'bg-hotel-gold text-white shadow-sm' : 'text-hotel-muted'}">뜻 가림</button>
+                </div>`
+              : ''
+          }
+        </div>
+
+        ${contentHtml}
+
+        <!-- 직접 영어 영작 & AI 어법 체크 섹션 -->
+        <section class="mt-5 space-y-3 rounded-3xl border border-hotel-gold/40 bg-white p-4 shadow-card">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-sm font-bold text-hotel-navy">
+              <i data-lucide="sparkles" class="h-4 w-4 text-hotel-gold"></i>
+              직접 영어 영작 &amp; AI 어법 체크
+            </h3>
+            <p class="mt-0.5 text-[11px] text-hotel-muted">오늘 외운 단어로 문장을 써보면 어법과 자연스러움을 비교해 드려요</p>
+          </div>
+
+          ${
+            group.words.length
+              ? `<div class="no-scrollbar flex gap-1.5 overflow-x-auto pb-0.5">
+                  ${group.words.slice(0, 8).map((w) => `<button type="button" data-practice-word="${esc(w.english)}" data-practice-key="${esc(slotKey)}" class="shrink-0 rounded-full border border-hotel-line bg-hotel-surface px-2.5 py-1 text-[11px] font-medium text-hotel-navy active:scale-95">+ ${esc(w.english)}</button>`).join('')}
+                </div>`
+              : ''
+          }
+
+          <form id="practice-check-form" data-practice-key="${esc(slotKey)}" data-practice-theme="${esc(currentDayObj.fullTheme)}" class="space-y-2">
+            <textarea id="practice-en-input" data-practice-key="${esc(slotKey)}" rows="2" placeholder="예: I would like to recommend our signature cocktail to you."
+              class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2.5 text-xs font-medium text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white">${esc(practiceDraft)}</textarea>
+            <input id="practice-ko-input" data-practice-key="${esc(slotKey)}" type="text" value="${esc(practiceKoDraft)}" placeholder="표현하고 싶은 한국어 뜻 (선택 입력)"
+              class="w-full rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2 text-xs text-hotel-navy outline-none focus:border-hotel-gold focus:bg-white" />
+            ${practiceErr ? `<p class="text-[11px] font-medium text-status-todo-text">${esc(practiceErr)}</p>` : ''}
+            <button type="submit" ${practiceBusy ? 'disabled' : ''}
+              class="flex w-full items-center justify-center gap-1.5 rounded-2xl bg-hotel-navy py-3 text-xs font-semibold text-white shadow-soft active:scale-[0.99] disabled:opacity-60">
+              <i data-lucide="check-circle-2" class="h-4 w-4 text-hotel-gold"></i>
+              ${practiceBusy ? 'AI가 어법을 분석하고 있어요...' : '어법 검사 · 교정 비교하기'}
+            </button>
+          </form>
+
+          ${
+            practiceResult
+              ? `<div class="space-y-3 rounded-2xl border p-3.5 ${practiceResult.isCorrect ? 'border-status-done-border bg-status-done-bg/45' : 'border-status-todo-border bg-status-todo-bg/45'}">
+                  <div class="flex items-center justify-between">
+                    <span class="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold ${practiceResult.isCorrect ? 'bg-status-done-text text-white' : 'bg-status-todo-text text-white'}">
+                      ${practiceResult.isCorrect ? '✓ 어법이 정확하고 자연스러워요!' : '! 어법·표현을 다듬어 보세요'}
+                    </span>
+                    <button type="button" data-speak="${esc(practiceResult.corrected)}" class="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11px] font-semibold text-hotel-navy shadow-sm">
+                      <i data-lucide="volume-2" class="h-3 w-3 text-hotel-gold"></i> 듣기
+                    </button>
+                  </div>
+
+                  <div class="grid grid-cols-1 gap-2">
+                    <div class="rounded-xl border border-hotel-line bg-white p-3">
+                      <p class="text-[10px] font-bold uppercase tracking-wider text-hotel-muted">내가 쓴 문장</p>
+                      <p class="mt-1 text-xs font-medium ${practiceResult.isCorrect ? 'text-hotel-navy' : 'text-status-todo-text'}">${esc(practiceResult.original)}</p>
+                    </div>
+                    <div class="rounded-xl border border-status-done-border bg-white p-3">
+                      <p class="text-[10px] font-bold uppercase tracking-wider text-status-done-text">올바른 자연스러운 표현</p>
+                      <p class="mt-1 text-xs font-bold text-hotel-navy">${esc(practiceResult.corrected)}</p>
+                      ${practiceResult.koreanTranslation ? `<p class="mt-1 text-[11px] text-hotel-muted">${esc(practiceResult.koreanTranslation)}</p>` : ''}
+                    </div>
+                  </div>
+
+                  ${
+                    Array.isArray(practiceResult.reasons) && practiceResult.reasons.length > 0
+                      ? `<div class="rounded-xl bg-white/90 p-3 space-y-1.5">
+                          <p class="text-[11px] font-bold text-hotel-navy">${practiceResult.isCorrect ? '좋은 포인트' : '왜 올바르지 않을까요?'}</p>
+                          ${practiceResult.reasons
+                            .map(
+                              (r) => `<div class="text-[11px] leading-relaxed">
+                                <span class="font-bold text-hotel-navy">• ${esc(r.point)}:</span>
+                                <span class="text-hotel-ink"> ${esc(r.explanation)}</span>
+                              </div>`
+                            )
+                            .join('')}
+                        </div>`
+                      : ''
+                  }
+                  ${
+                    practiceResult.tip
+                      ? `<p class="text-[11px] font-medium text-hotel-navy">💡 ${esc(practiceResult.tip)}</p>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+        </section>`;
+    }
+
     return `
       <div class="space-y-4 pb-10">
-        <!-- Back Header + 주차 진행도·테스트 초기화 -->
         <header class="flex items-center justify-between gap-2 pt-1">
           <button type="button" data-action="go-home" class="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-hotel-navy">
             <i data-lucide="chevron-left" class="h-4 w-4"></i> 홈
           </button>
           <div class="text-center">
             <p class="font-serif-brand text-lg font-bold text-hotel-navy">${weekObj.weekNum}주차 학습</p>
-            <p class="text-[11px] font-semibold ${stats.percent === 100 ? 'text-status-done-text' : 'text-hotel-gold'}">주차 진도율 ${stats.percent}%</p>
+            <p class="text-[10px] font-semibold text-hotel-muted">총 ${stats.percent}% (<span class="text-status-done-text">완료 ${stats.masteredPercent}%</span> · <span class="text-status-todo-text">재암기 ${stats.reviewPercent}%</span>)</p>
           </div>
           <div class="flex shrink-0 items-center gap-1.5">
             <button type="button" data-action="reset-current-week" title="이 주차 진행도·테스트 초기화"
@@ -1366,14 +1832,19 @@
               <i data-lucide="rotate-ccw" class="h-3 w-3"></i>
               초기화
             </button>
-            <div class="inline-flex rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
-              <button type="button" data-study-mode="list" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'list' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">리스트</button>
-              <button type="button" data-study-mode="flashcard" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'flashcard' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">카드</button>
-            </div>
+            ${
+              !isTestTab && !isReviewTab
+                ? `<div class="inline-flex rounded-xl border border-hotel-line bg-hotel-surface p-0.5">
+                    <button type="button" data-study-mode="list" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'list' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">리스트</button>
+                    <button type="button" data-study-mode="flashcard" class="rounded-lg px-2 py-1 text-[11px] font-semibold ${state.studyMode === 'flashcard' ? 'bg-hotel-navy text-white' : 'text-hotel-muted'}">카드</button>
+                  </div>`
+                : ''
+            }
           </div>
         </header>
 
-        <!-- Weekly Day Category Chips (연초록 완료 / 연빨강 미완료) -->
+        ${renderSplitProgressBar(stats.masteredPercent, stats.reviewPercent, 'h-1.5')}
+
         <div class="no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
           ${weekObj.days
             .map((d, idx) => {
@@ -1392,82 +1863,31 @@
                 </button>`;
             })
             .join('')}
-        </div>
-
-        <!-- Current Day Summary Strip + 이 주 테마 변경 버튼 -->
-        <div class="flex items-center justify-between gap-2 rounded-2xl bg-hotel-surface px-3.5 py-2.5 text-xs">
-          <div class="min-w-0 flex-1">
-            <p class="truncate font-semibold text-hotel-navy">${esc(currentDayObj.fullTheme)}</p>
-            <p class="text-[10px] font-medium text-hotel-muted">단어 ${group.words.length} · 예문 ${group.sentences.length} · 슬랭 ${group.slangs.length}</p>
-          </div>
-          <button type="button" data-action="open-week-theme"
-            class="inline-flex shrink-0 items-center gap-1 rounded-full border border-hotel-gold/40 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-hotel-navy shadow-sm active:scale-95">
-            <i data-lucide="sliders-horizontal" class="h-3 w-3 text-hotel-gold"></i>
-            ${weekObj.isCustomTheme ? '맞춤 테마' : '이 주 테마'}
-          </button>
-        </div>
-
-        ${(() => {
-          const currentPoolKey = `${weekObj.weekCode}::${currentDayObj.fullTheme}`;
-          if (state.loadingPoolKeys[currentPoolKey]) {
-            return `<div class="flex items-center gap-2.5 rounded-2xl border border-hotel-gold/40 bg-hotel-gold-soft/50 px-3.5 py-2.5 text-xs text-hotel-navy">
-              <i data-lucide="sparkles" class="h-4 w-4 shrink-0 animate-pulse text-hotel-gold"></i>
-              <span>AI가 ${weekObj.weekNum}주차 '${esc(currentDayObj.shortTheme)}' 새 표현을 준비하고 있어요...</span>
-            </div>`;
-          }
-          if (sb && state.failedPoolKeys[currentPoolKey] && !(state.sharedPoolCache[currentPoolKey] && state.sharedPoolCache[currentPoolKey].length)) {
-            return `<div class="flex items-center justify-between gap-2 rounded-2xl border border-hotel-line bg-hotel-surface px-3.5 py-2 text-[11px] text-hotel-muted">
-              <span>기본 커리큘럼으로 표시 중입니다.</span>
-              <button type="button" data-action="retry-pool" data-pool-week="${esc(weekObj.weekCode)}" data-pool-theme="${esc(currentDayObj.fullTheme)}" class="shrink-0 font-semibold text-hotel-navy underline">AI 새 표현 불러오기</button>
-            </div>`;
-          }
-          return '';
-        })()}
-
-        <!-- 전체 / 재암기만 보기 필터 -->
-        <div class="flex items-center gap-1.5">
-          <button type="button" data-study-filter="all"
-            class="rounded-full px-3 py-1.5 text-xs font-semibold transition ${!state.studyOnlyReview ? 'bg-hotel-navy text-white' : 'border border-hotel-line bg-white text-hotel-muted'}">
-            전체 (${group.all.length})
-          </button>
-          <button type="button" data-study-filter="review"
-            class="rounded-full px-3 py-1.5 text-xs font-bold transition ${state.studyOnlyReview ? 'bg-status-todo-text text-white' : 'border border-status-todo-border bg-status-todo-bg text-status-todo-text'}">
-            재암기만 보기 (${reviewInDayCount})
-          </button>
-        </div>
-
-        <!-- Study Cards -->
-        ${contentHtml}
-
-        <!-- Flow Action Card: 학습 완료 → 테스트 보러가기 → 오답노트 작성하기 -->
-        <section class="mt-4 space-y-2.5 rounded-3xl border border-hotel-line bg-hotel-surface p-4">
-          <div class="flex items-center justify-between">
-            <p class="text-xs font-bold text-hotel-navy">${weekObj.weekNum}주차 마무리 단계</p>
-            <span class="text-[11px] font-semibold ${stats.allDaysDone ? 'text-status-done-text' : 'text-status-todo-text'}">
-              ${stats.allDaysDone ? '모든 학습 완료!' : `남은 항목 ${stats.totalCount - stats.doneCount}개`}
-            </span>
-          </div>
-
-          <button type="button" data-start-test="${weekObj.weekNum}"
-            class="flex w-full items-center justify-center gap-2 rounded-2xl py-3.5 text-sm font-semibold transition active:scale-[0.99] ${
-              stats.allDaysDone
-                ? 'bg-hotel-navy text-white shadow-soft'
-                : 'border border-hotel-navy/25 bg-white text-hotel-navy'
+          <button type="button" data-slot="5"
+            class="shrink-0 rounded-2xl border px-3 py-2 text-left transition ${
+              isTestTab
+                ? 'border-hotel-navy bg-hotel-navy text-white shadow-sm'
+                : stats.testRecord
+                  ? 'border-status-done-border bg-status-done-bg text-status-done-text'
+                  : 'border-hotel-gold/50 bg-hotel-gold-soft/70 text-hotel-navy'
             }">
-            <i data-lucide="clipboard-check" class="h-4 w-4 text-hotel-gold"></i>
-            ${stats.testRecord ? `주간 테스트 다시 보기 (최근 ${stats.testRecord.scorePercent}%)` : '주간 테스트 보러가기 (단어12·예문3·슬랭1~2)'}
+            <p class="text-[10px] font-bold opacity-80">${weekObj.testDay.weekday} · ${formatShortDate(weekObj.testDay.date)}</p>
+            <p class="text-xs font-bold">테스트 ${stats.testRecord ? `${stats.testRecord.scorePercent}%` : '보기'}</p>
           </button>
+          <button type="button" data-slot="6"
+            class="shrink-0 rounded-2xl border px-3 py-2 text-left transition ${
+              isReviewTab
+                ? 'border-hotel-navy bg-hotel-navy text-white shadow-sm'
+                : stats.testRecord && wrongCount === 0
+                  ? 'border-status-done-border bg-status-done-bg text-status-done-text'
+                  : 'border-hotel-line bg-white text-hotel-navy'
+            }">
+            <p class="text-[10px] font-bold opacity-80">${weekObj.reviewDay.weekday} · ${formatShortDate(weekObj.reviewDay.date)}</p>
+            <p class="text-xs font-bold">오답노트 ${stats.testRecord ? (wrongCount > 0 ? `(${wrongCount})` : '✓') : ''}</p>
+          </button>
+        </div>
 
-          ${
-            stats.testRecord
-              ? `<button type="button" data-open-review="${weekObj.weekNum}"
-                  class="flex w-full items-center justify-center gap-2 rounded-2xl border border-status-done-border bg-status-done-bg py-3 text-xs font-bold text-status-done-text active:scale-[0.99]">
-                  <i data-lucide="pen-tool" class="h-4 w-4"></i>
-                  오답노트 · 3줄 영작 작성하기 ${wrongCount > 0 ? `(오답 ${wrongCount}개)` : '(만점!)'}
-                </button>`
-              : ''
-          }
-        </section>
+        ${bodyHtml}
       </div>`;
   }
 
@@ -1714,8 +2134,8 @@
       const availableThemes = getAllAvailableThemes(profile);
 
       html += `
-        <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
-          <div class="flex max-h-[88dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white p-5 shadow-floating safe-bottom">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-hotel-navy/35 p-4 backdrop-blur-[2px]">
+          <div class="flex max-h-[85dvh] w-full max-w-[400px] flex-col rounded-3xl bg-white p-5 shadow-floating">
             <div class="mb-4 flex items-center justify-between">
               <div>
                 <h2 class="text-base font-bold text-hotel-navy">${isWeekScope ? `${state.activeWeekNum}주차 테마 설정` : '기본 학습 테마 (전체 기간 유지)'}</h2>
@@ -1760,8 +2180,8 @@
         ? new Date(d.sessionExpiresAt).toLocaleDateString('ko-KR')
         : '30일 자동 연장';
       html += `
-        <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
-          <div class="flex max-h-[90dvh] w-full max-w-[430px] flex-col rounded-t-3xl bg-white shadow-floating">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-hotel-navy/35 p-4 backdrop-blur-[2px]">
+          <div class="flex max-h-[85dvh] w-full max-w-[400px] flex-col rounded-3xl bg-white shadow-floating">
             <div class="flex items-center justify-between border-b border-hotel-line px-5 py-4">
               <div>
                 <h2 class="text-base font-bold text-hotel-navy">설정 및 정보 수정</h2>
@@ -1770,7 +2190,7 @@
               <button type="button" data-action="close-settings" class="rounded-full p-2 text-hotel-muted"><i data-lucide="x" class="h-5 w-5"></i></button>
             </div>
 
-            <form id="settings-form" data-scroll-box="settings" class="flex-1 space-y-5 overflow-y-auto px-5 py-5 safe-bottom">
+            <form id="settings-form" data-scroll-box="settings" class="flex-1 space-y-5 overflow-y-auto px-5 py-5">
               <!-- 데이터 연결 상태 (CLOUD / LOCAL) -->
               <section class="flex items-center justify-between rounded-2xl border border-hotel-line bg-hotel-surface px-4 py-3">
                 <div>
@@ -1828,6 +2248,18 @@
                 <p class="mt-1.5 text-[11px] text-hotel-muted">자동 로그인 유지: ${expText}까지</p>
               </section>
 
+              <!-- 주간 테스트 요일 설정 (테스트 요일 기준 5일 학습 + 테스트 + 오답노트 자동 구성) -->
+              <section>
+                <h3 class="mb-2 text-xs font-bold uppercase tracking-wider text-hotel-navy">주간 테스트 요일</h3>
+                <div class="grid grid-cols-7 gap-1">
+                  ${WEEKDAYS_KO.map((wd, idx) => {
+                    const selected = getTestWeekday(d) === idx;
+                    return `<button type="button" data-st-test-weekday="${idx}" class="rounded-xl border py-2 text-xs font-bold transition ${selected ? 'border-hotel-navy bg-hotel-navy text-white shadow-sm' : 'border-hotel-line bg-hotel-surface text-hotel-muted'}">${wd}</button>`;
+                  }).join('')}
+                </div>
+                <p class="mt-2 rounded-xl bg-hotel-gold-soft/55 px-3 py-2 text-[11px] font-semibold text-hotel-navy">${esc(getSchedulePreviewText(getTestWeekday(d)))}</p>
+              </section>
+
               <!-- TTS 음성 -->
               <section class="grid grid-cols-2 gap-2.5">
                 <div class="flex rounded-xl border border-hotel-line bg-hotel-surface p-1">
@@ -1868,8 +2300,8 @@
     if (state.showSlangModal) {
       if (state.slangPicked.length === 0) spinSlang();
       html += `
-        <div class="fixed inset-0 z-50 flex items-end justify-center bg-hotel-navy/35 backdrop-blur-[2px]">
-          <div class="w-full max-w-[430px] rounded-t-3xl bg-white p-5 shadow-floating safe-bottom">
+        <div class="fixed inset-0 z-50 flex items-center justify-center bg-hotel-navy/35 p-4 backdrop-blur-[2px]">
+          <div class="w-full max-w-[400px] rounded-3xl bg-white p-5 shadow-floating">
             <div class="mb-4 flex items-center justify-between">
               <div>
                 <h2 class="text-base font-bold text-hotel-navy">오늘의 슬랭 룰렛</h2>
@@ -1961,6 +2393,28 @@
     const nextScrollBox = root.querySelector('[data-scroll-box]');
     if (nextScrollBox && !resetScroll) {
       nextScrollBox.scrollTop = prevModalY;
+    }
+
+    // 홈 진입 시 완료된 주차 다음 주차를 화면 중앙에 자동 위치
+    if (state.view === 'home' && state.shouldCenterFocusWeek && !state.showThemeModal && !state.showSettingsModal && !state.showSlangModal) {
+      state.shouldCenterFocusWeek = false;
+      const focusEl = root.querySelector('[data-focus-week="true"]');
+      if (focusEl && Number(focusEl.getAttribute('data-open-week')) > 1) {
+        requestAnimationFrame(() => {
+          focusEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        });
+      }
+    }
+
+    // 주차 진입 시 오늘 날짜에 해당하는 요일 칩을 가로 중앙에 자동 위치
+    if (state.view === 'week' && state.shouldCenterActiveChip) {
+      state.shouldCenterActiveChip = false;
+      const chipEl = root.querySelector(`[data-slot="${state.activeSlotIndex}"]`);
+      if (chipEl) {
+        requestAnimationFrame(() => {
+          chipEl.scrollIntoView({ behavior: 'auto', inline: 'center', block: 'nearest' });
+        });
+      }
     }
   }
 
@@ -2093,14 +2547,40 @@
     // Navigation & Drill-down
     root.querySelectorAll('[data-open-week]').forEach((el) => {
       el.onclick = () => {
-        state.activeWeekNum = Number(el.getAttribute('data-open-week'));
-        state.activeSlotIndex = 0;
+        const wkNum = Number(el.getAttribute('data-open-week'));
+        const { weeks } = buildWeeks(state.bundle.profile);
+        const weekObj = weeks.find((w) => w.weekNum === wkNum) || weeks[0];
+        const todayISO = formatISODate(new Date());
+        let targetSlot = -1;
+        if (weekObj) {
+          const matchedDay = weekObj.days.find((d) => d.date === todayISO);
+          if (matchedDay) {
+            targetSlot = matchedDay.slotIndex;
+          } else if (weekObj.testDay && weekObj.testDay.date === todayISO) {
+            targetSlot = 5;
+          } else if (weekObj.reviewDay && weekObj.reviewDay.date === todayISO) {
+            targetSlot = 6;
+          } else {
+            // 오늘 날짜가 없는 주차는 아직 완료하지 않은 첫 학습일(또는 테스트일)로 이동
+            const stats = getWeekStats(weekObj, state.bundle.profile, getAllItems());
+            const firstIncomplete = stats.dayStats.findIndex((ds) => !ds.isDone);
+            if (firstIncomplete >= 0) targetSlot = firstIncomplete;
+            else if (!stats.testRecord) targetSlot = 5;
+            else targetSlot = 0;
+          }
+        }
+        state.activeWeekNum = wkNum;
+        state.activeSlotIndex = targetSlot >= 0 ? targetSlot : 0;
         state.fcIndex = 0;
         state.fcRevealed = false;
+        state.studyRevealedMap = {};
+        state.shouldCenterActiveChip = true;
         state.view = 'week';
         window.scrollTo(0, 0);
         render();
-        ensureSharedPoolForWeek(state.activeWeekNum, state.bundle.profile);
+        if (state.activeSlotIndex < 5) {
+          ensureSharedPoolForSlot(state.activeWeekNum, state.activeSlotIndex, state.bundle.profile);
+        }
       };
     });
     root.querySelectorAll('[data-slot]').forEach((el) => {
@@ -2108,7 +2588,11 @@
         state.activeSlotIndex = Number(el.getAttribute('data-slot'));
         state.fcIndex = 0;
         state.fcRevealed = false;
+        state.studyRevealedMap = {};
         render();
+        if (state.activeSlotIndex < 5) {
+          ensureSharedPoolForSlot(state.activeWeekNum, state.activeSlotIndex, state.bundle.profile);
+        }
       };
     });
     root.querySelectorAll('[data-start-test]').forEach((el) => {
@@ -2117,7 +2601,8 @@
     root.querySelectorAll('[data-open-review]').forEach((el) => {
       el.onclick = () => {
         state.activeWeekNum = Number(el.getAttribute('data-open-review'));
-        state.view = 'review';
+        state.activeSlotIndex = 6;
+        state.view = 'week';
         window.scrollTo(0, 0);
         render();
       };
@@ -2135,10 +2620,55 @@
     root.querySelectorAll('[data-expand]').forEach((el) => {
       el.onclick = () => {
         const id = el.getAttribute('data-expand');
+        if (state.studyListHide !== 'none' && !state.studyRevealedMap[id]) {
+          state.studyRevealedMap[id] = true;
+          render();
+          return;
+        }
         state.studyExpandedId = state.studyExpandedId === id ? null : id;
         render();
       };
     });
+    root.querySelectorAll('[data-list-hide]').forEach((el) => {
+      el.onclick = () => {
+        state.studyListHide = el.getAttribute('data-list-hide') || 'none';
+        state.studyRevealedMap = {};
+        render();
+      };
+    });
+    root.querySelectorAll('[data-practice-word]').forEach((el) => {
+      el.onclick = () => {
+        const word = el.getAttribute('data-practice-word') || '';
+        const key = el.getAttribute('data-practice-key') || '';
+        if (!key || !word) return;
+        const cur = (state.practiceDrafts[key] || '').trim();
+        state.practiceDrafts[key] = cur ? `${cur} ${word}` : word;
+        render();
+      };
+    });
+    const practiceEnInput = root.querySelector('#practice-en-input');
+    if (practiceEnInput) {
+      practiceEnInput.oninput = (e) => {
+        const key = practiceEnInput.getAttribute('data-practice-key') || '';
+        if (key) state.practiceDrafts[key] = e.target.value;
+      };
+    }
+    const practiceKoInput = root.querySelector('#practice-ko-input');
+    if (practiceKoInput) {
+      practiceKoInput.oninput = (e) => {
+        const key = practiceKoInput.getAttribute('data-practice-key') || '';
+        if (key) state.practiceKoDrafts[key] = e.target.value;
+      };
+    }
+    const practiceForm = root.querySelector('#practice-check-form');
+    if (practiceForm) {
+      practiceForm.onsubmit = (e) => {
+        e.preventDefault();
+        const key = practiceForm.getAttribute('data-practice-key') || '';
+        const theme = practiceForm.getAttribute('data-practice-theme') || '';
+        if (key) checkPracticeGrammar(key, theme);
+      };
+    }
     root.querySelectorAll('[data-set-status]').forEach((el) => {
       el.onclick = (e) => {
         e.stopPropagation();
@@ -2365,6 +2895,12 @@
         e.target.value = String(state.stDraft.goalSentenceCount);
       };
     }
+    root.querySelectorAll('[data-st-test-weekday]').forEach((el) => {
+      el.onclick = () => {
+        state.stDraft.testWeekday = Number(el.getAttribute('data-st-test-weekday'));
+        render();
+      };
+    });
     root.querySelectorAll('[data-st-accent]').forEach((el) => {
       el.onclick = () => {
         state.stDraft.ttsAccent = el.getAttribute('data-st-accent');
@@ -2402,12 +2938,15 @@
           });
           state.bundle.profile.ttsAccent = state.stDraft.ttsAccent;
           state.bundle.profile.ttsRate = state.stDraft.ttsRate;
+          state.bundle.profile.testWeekday = getTestWeekday(state.stDraft);
           await syncProfile(state.bundle.profile);
+          await syncUserMeta();
           saveLocalBundle(state.bundle);
         } else {
           state.bundle.profile = Object.assign({}, state.stDraft, { email: nextEmail });
           saveLocalBundle(state.bundle);
           await syncProfile(state.bundle.profile);
+          await syncUserMeta();
         }
         state.showSettingsModal = false;
         render();
@@ -2420,6 +2959,7 @@
         const act = el.getAttribute('data-action');
         if (act === 'go-home') {
           state.view = 'home';
+          state.shouldCenterFocusWeek = true;
           render({ resetScroll: true });
         } else if (act === 'open-onboarding') {
           const p = state.bundle.profile;
@@ -2462,7 +3002,7 @@
           state.showThemeModal = false;
           render();
           if (state.view === 'week') {
-            ensureSharedPoolForWeek(state.activeWeekNum, state.bundle.profile);
+            ensureSharedPoolForSlot(state.activeWeekNum, state.activeSlotIndex, state.bundle.profile);
           }
         } else if (act === 'retry-pool') {
           const wk = el.getAttribute('data-pool-week');
@@ -2536,9 +3076,10 @@
             ]);
           }
         } else if (act === 'reset-settings') {
-          if (!window.confirm('테마(기본 5개), 주차별 맞춤 테마, 일일 학습량(단어 12·문장 3), 음성 설정을 기본값으로 초기화할까요?')) return;
+          if (!window.confirm('테마(기본 5개), 주차별 맞춤 테마, 테스트 요일(일요일), 일일 학습량(단어 12·문장 3), 음성 설정을 기본값으로 초기화할까요?')) return;
           const resetProfile = Object.assign({}, state.bundle.profile, {
             selectedThemes: [...THEMES],
+            testWeekday: 0,
             goalWordCount: 12,
             goalSentenceCount: 3,
             ttsAccent: 'en-US',
@@ -2550,13 +3091,7 @@
           saveLocalBundle(state.bundle);
           render();
           await syncProfile(resetProfile);
-          if (sb && resetProfile.id) {
-            await sb.from('custom_study_items').upsert({
-              id: 'META-WEEK-THEMES-' + resetProfile.id,
-              user_id: resetProfile.id,
-              item_data: { __meta: 'weekThemes', weekThemes: {} },
-            });
-          }
+          await syncUserMeta();
         } else if (act === 'reset-all-progress') {
           if (!window.confirm('모든 주차의 학습 진행도, 주간 테스트 점수, 오답노트 기록을 초기화할까요? (되돌릴 수 없습니다)')) return;
           state.bundle.studyStatusMap = {};
